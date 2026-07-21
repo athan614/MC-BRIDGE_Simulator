@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+title: "MC-BRIDGE: A Modular Receiver-Chain Simulation Framework for OECT-Based Molecular Communication"
+message: "If you use MC-BRIDGE, please cite the exact software release or commit used for your results."
+type: software
+authors:
+  - family-names: "Ni"
+    given-names: "Hongbin"
+  - family-names: "Akan"
+    given-names: "Ozgur B."
+repository-code: "https://github.com/athan614/MC-BRIDGE_Simulator"
+url: "https://github.com/athan614/MC-BRIDGE_Simulator"
+license: MIT
+keywords:
+  - molecular communication
+  - organic electrochemical transistor
+  - OECT
+  - bioelectronics
+  - dopamine
+  - serotonin
+  - MoSK
+  - CSK
+  - hybrid modulation
+  - receiver-chain simulation
+  - simulator verification
+version: "1.0.0"

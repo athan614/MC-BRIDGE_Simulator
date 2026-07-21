@@ -1,0 +1,88 @@
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mc-bridge-simulator"
+dynamic = ["version"]
+description = "Modular receiver-chain simulation framework for OECT-based molecular communication"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = [
+  "molecular communication",
+  "organic electrochemical transistor",
+  "OECT",
+  "bioelectronics",
+  "receiver simulation",
+  "information theory",
+]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering",
+]
+
+authors = [
+  { name = "Hongbin Ni" },
+  { name = "Ozgur B. Akan" },
+]
+
+dependencies = [
+  "numpy>=2.3.4",
+  "scipy>=1.16.2",
+  "pandas>=2.3.3",
+  "matplotlib>=3.10.7",
+  "seaborn>=0.13.2",
+  "PyYAML>=6.0.3",
+  "tqdm>=4.67.1",
+  "rich>=14.2.0",
+  "psutil>=7.1.1",
+  "cycler>=0.12.1",
+]
+
+[project.optional-dependencies]
+analysis = [
+  "pyarrow>=21.0.0",
+]
+ui = [
+  "streamlit>=1.52.0",
+  "altair>=5.4.1",
+]
+dev = [
+  "pytest>=8.4.2",
+  "pytest-cov>=7.0.0",
+  "black>=25.9.0",
+  "ruff>=0.14.2",
+  "mypy>=1.18.2",
+  "types-tqdm>=4.67.0.20250809",
+  "pip-tools>=7.5.1",
+  "jupyter>=1.1.1",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["mc_bridge", "src", "analysis"]
+
+[tool.hatch.version]
+path = "mc_bridge/_version.py"
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "analysis/tests", "tools/tests"]
+norecursedirs = ["PRODUCTION", "results", ".git", ".venv"]
+
+[project.scripts]
+mc-bridge = "analysis.run_core_stages:main"
+mc-bridge-pipeline = "analysis.run_pipeline:main"
+mc-bridge-dashboard = "analysis.dashboard.launcher:main"
+
+[project.urls]
+Homepage = "https://github.com/athan614/MC-BRIDGE_Simulator"
+Documentation = "https://github.com/athan614/MC-BRIDGE_Simulator/tree/main/docs"
+Issues = "https://github.com/athan614/MC-BRIDGE_Simulator/issues"
+Source = "https://github.com/athan614/MC-BRIDGE_Simulator"

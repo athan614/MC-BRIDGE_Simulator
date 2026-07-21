@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.11"
+          - os: ubuntu-latest
+            python: "3.12"
+          - os: ubuntu-latest
+            python: "3.13"
+          - os: windows-latest
+            python: "3.11"
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+
+      - name: Install MC-BRIDGE
+        run: python -m pip install -e ".[ui,dev]"
+
+      - name: Verify installed dependencies
+        run: python -m pip check
+
+      - name: Verify public commands
+        run: |
+          mc-bridge --version
+          mc-bridge-pipeline --version
+          mc-bridge-dashboard --version
+
+      - name: Run tests
+        run: python -m pytest -q
+
+  release-policy:
+    name: Resolved environment and release scope
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up reference Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.lock.txt
+
+      - name: Install resolved reference environment
+        run: |
+          python -m pip install -r requirements.lock.txt
+          python -m pip install -e ".[ui]" --no-deps
+
+      - name: Verify locked dependencies and public commands
+        run: |
+          python -m pip check
+          mc-bridge --version
+          mc-bridge-pipeline --version
+          mc-bridge-dashboard --version
+
+      - name: Build and verify curated release tree
+        run: |
+          python tools/build_production_tree.py
+          python tools/verify_release_tree.py PRODUCTION

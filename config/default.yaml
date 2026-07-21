@@ -1,0 +1,242 @@
+# Corrected default.yaml configuration for DA/SERO/CTRL tri-channel OECT simulations
+
+# -------- Physical & biological constants --------
+alpha: 0.20                      # ECS volume fraction
+clearance_rate: 0.01             # s^-1 (k')
+detection_bandwidth_Hz: 50       # Legacy top-level analog detection bandwidth fallback
+
+# -------- Neurotransmitter-specific parameters ----
+neurotransmitters:
+  DA:
+    name: "Dopamine (DA)"
+    # Binding (Kd ~150 nM → choose kon=1e5 -> koff=1.5e-2 s^-1)
+    k_on_M_s: 1e5
+    k_off_s: 0.015
+    # Transport
+    D_m2_s: 4.9e-10          # aqueous; in tissue your model uses D/λ^2
+    lambda: 1.6
+    # Device coupling (keep opposite sign vs. SERO to preserve dual-channel separation)
+    q_eff_e: -0.35
+
+  SERO:
+    name: "Serotonin (5-HT)"
+    # Binding (Kd ~30 nM → choose kon=1e5 -> koff=3.0e-3 s^-1)
+    k_on_M_s: 1e5
+    k_off_s: 0.003
+    # Transport (typical small aromatic amine)
+    D_m2_s: 5.3e-10
+    lambda: 1.6
+    # Device coupling (opposite sign to DA)
+    q_eff_e: 0.35
+
+  CTRL:
+    name: "Control"
+    k_on_M_s: 0.0
+    k_off_s: 0.0
+    D_m2_s: 4.9e-10
+    lambda: 1.6
+    q_eff_e: 0.0
+
+# -------- OECT transduction interpretation --------
+transduction:
+  q_eff_tortuosity_policy: legacy_divide_lambda  # legacy_divide_lambda | lumped
+
+# -------- Passive receiver geometry --------
+transport:
+  observer_model: point             # point | square_area_average
+  gate_side_um: 200                 # Square side length, used only by square_area_average
+  observer_quadrature_order: 24     # Tensor-product Gauss-Legendre order per axis
+
+# -------- Release profile --------
+T_release_ms: 10
+burst_shape: "rect"             # "rect" | "gamma"
+gamma_shape_k: 2.0              # used only if burst_shape == "gamma"
+gamma_scale_theta: 5e-3         # s
+
+# -------- Binding layer --------
+N_apt: 2e8                      # CORRECTED: Consistent with literature (was 4e8)
+binding:
+  mode: reversible               # reversible | irreversible_capture
+  N_sites: 2e8                  # Keep aligned with N_apt; current binding code reads this nested value
+  # Binding rates are defined per receiver channel under neurotransmitters.<DA|SERO|CTRL>.
+  # Legacy/global binding.k_on_M_s and binding.k_off_s are intentionally omitted.
+  # N_sites_da: 4e8               # DA channel
+  # N_sites_sero: 4e8             # SERO channel
+  # N_sites_ctrl: 0               # CTRL channel
+
+# -------- OECT device --------
+oect:
+  gm_S: 0.005                    # 5 mS transconductance
+  C_tot_F: 5e-8               # Optimized capacitance (was 4e-7)
+  R_ch_Ohm: 500                 # Channel resistance for Johnson noise
+  # tau_OECT_s intentionally omitted. It is helper-only for future impulse-response studies;
+  # the standard Monte Carlo receiver path does not apply OECT temporal filtering.
+  I_dc_A: 1.0e-4                # 100 µA baseline current for proper noise scaling
+  V_g_bias_V: -0.2             # -200 mV gate bias
+
+# -------- Noise --------
+noise:
+  model: continuous_sequence     # One electrical-noise record spans the complete symbol sequence.
+  sample_rate_Hz: 200            # Electrical grid, independent of the molecular transport time step.
+  low_frequency_cutoff_Hz: 1.0e-3  # Fixed PSD plateau corner for flicker and drift.
+  max_electrical_sequence_samples: 20000000
+  rho_corr: 0.9                 # Pre-CTRL equicorrelation for OECT triplet noise; must match rho_correlated when both are set.
+  rho_correlated: 0.9           # Backward-compatible alias for rho_corr.
+  rho_signal_ctrl: 0.9          # Fixed/scenario Corr(signal, CTRL) for baseline common-mode rejection.
+  alpha_H: 1.0e-3               # Reduced 1/f noise (was 3.0e-3)
+  K_d_Hz: 1e-16                 # Drift noise
+  N_c: 4.5e11                   # CORRECTED: Literature standard
+  effective_correlation: 0.9        # Legacy/config fallback for correlation-sensitive noise calculations.
+  detection_bandwidth_Hz: 50        # Analog bandwidth resolved on the independent electrical grid.
+  rho_between_channels_after_ctrl: 0.5  # Fixed/scenario residual Corr(DA-CTRL, SERO-CTRL) for the baseline scenario.
+
+# -------- Simulation window --------
+# monte_carlo_trials: 10000
+sim:
+  time_window_s: 20
+  dt_s: 0.01
+  temperature_K: 310.0
+  deterministic_mode: false     # Flag: Use means instead of stochastic
+
+# ——— Simulation / figure sweeps ———
+# Mode-specific distance grids: dense near transmitter, trimmed tails for performance
+lod_distances_um:
+  MoSK: [25, 30, 35, 40, 45, 60, 75, 90, 110, 130]
+  CSK: [25, 30, 35, 40, 45, 60, 75, 90, 110, 130]
+  Hybrid: [25, 30, 35, 40, 45, 60, 75, 90, 110, 130]
+# Legacy grids retained for reference
+# distances_um: [15, 25, 35, 45, 55, 65, 75, 85, 95, 105, 110, 115, 120, 125, 130, 135, 140, 145, 150]
+# distances_um_high_res: [15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100, 105, 110, 125, 150, 175]
+Nm_range:
+  MoSK: [200, 330, 530, 870, 1400, 2300, 3800, 6200, 9000, 11000]
+  CSK: [1000, 1600, 2500, 4000, 6400, 8000, 10000, 13000, 16000, 17500]
+  Hybrid: [500, 1200, 2850, 6800, 10400, 14000, 15500, 16500, 17500, 18500]
+
+# -------- Detection layer --------
+detection:
+  modulation: "MoSK"            # MoSK | CSK | hybrid
+  decision_window_s: 20         # legacy fixed window (ignored when policy != fixed)
+  # threshold_nA:                 # only used for CSK (2-level) or CTRL threshold tests
+    # DA: 0.75e-9
+    # SERO: 0.60e-9
+  sequence_length: 1000         # symbols per Monte-Carlo run
+  # monte_carlo_trials: 10000
+  snr_dB_range: [-10, 20]       # analytic BER curves
+  #mu0_da: 2.442e-05            # Mean charge for DA class
+  #mu1_sero: -2.620e-05         # Mean charge for SERO class
+  show_progress: true          # Show progress bars
+  decision_window_policy: fraction_of_ts
+  decision_window_fraction: 0.6  # tail integration fraction (tune per study)
+  decision_window_anchor: tail   # explicit tail anchoring for downstream helpers
+  # optional: min_decision_samples: 32
+
+  # -------- End-to-end pipeline --------
+pipeline:
+  symbol_period_s: 60.0         # Extended Ts for low-frequency (OECT regime)
+  lod_nm_max: 1000000            # Maximum Nm for LoD search (was hardcoded 100k)
+  min_symbol_period_s: 5.0      # Minimum symbol period (was hardcoded 20s)
+  distance_um: 45               # Sensitivity/anchor distance (was 50)
+  Nm_per_symbol: 5000          # molecules per burst (warm-start baseline; was 1e7)
+  sequence_length: 1000         # symbols per Monte-Carlo run
+  random_seed: 2025
+  modulation: "Hybrid"            # Options: "MoSK", "CSK", "Hybrid"
+  enable_isi: True              # Master switch for the inter-symbol interference model
+  isi_memory: 5                 # Default memory (will be made dynamic in analysis script)
+  guard_factor: 0.15             # g in Ts=(1+g)*t95 (relative to t95)
+  lod_nm_min: 50                # New flexible lower bound for LoD search
+  csk_target_channel: "DA"     # Defines the molecule used for the pure CSK scheme
+
+  # level_probs: [0.25, 0.25, 0.25, 0.25]  # For energy-fairness calculations
+  csk_levels: 4                 # Number of concentration levels for CSK and Hybrid modes
+  csk_level_scheme: "uniform"   # Mapping scheme for CSK levels (uniform avoids level-0)
+  csk_tail_fraction: 1.0        # Fractional policy now uses entire tail slice
+  # Receptor non-specific binding is intentionally not exposed here; current runtime binding assumes
+  # perfect DA/SERO receptor selectivity. Use csk_leakage_frac only for CSK combiner leakage.
+  # NEW: Dual-channel CSK configuration
+  csk_dual_channel: true          # enable dual-channel CSK
+  csk_combiner: "zscore"          # one of: ["zscore","whitened","leakage"]
+  csk_leakage_frac: 0.0           # fractional mean leakage on the 'other' channel (0–0.2 typical)
+  csk_store_combiner_meta: true   # persist combiner + (σ,ρ) into CSVs
+  isi_memory_cap_symbols: 60   # cap the ISI tail
+  detector_mode: "zscore"       # Detector statistic: zscore | raw | whitened
+
+  # -------- Advanced Optimization Parameters --------
+  # Adaptive calibration tuning (Issue 1 optimization)
+  _cal_eps_rel: 0.01              # 1% convergence threshold
+  _cal_patience: 2                # Wait 2 iterations before stopping
+  _cal_min_seeds: 4               # Minimum seeds before early stopping
+  _cal_min_samples_per_class: 50  # Minimum samples per class
+  _cal_enable_es_mosk: true       # Enable early stopping for MoSK
+  _cal_enable_es_hybrid: true     # Enable early stopping for Hybrid
+  # Window guard tuning (Issue 2 optimization)
+  _min_decision_points: 4       # Minimum time points for window guard
+
+  # channel_spacing_um: 200       # example three-channel spacing
+  # Channel positions relative to organoid center
+  # channel_positions:
+    # DA: {x: -200, y: 0, z: 0}     # μm
+    # SERO: {x: 0, y: 0, z: 0}      # μm
+    # CTRL: {x: 200, y: 0, z: 0}    # μm
+  # Geometry-aware OECT transduction controls are intentionally not exposed here
+  # until geometry changes simulated current.
+  # Aptamer specificity matrix (perfect selectivity assumed)
+  # aptamer_specificity:
+    # DA: {DA: 1.0, SERO: 0.0}      # DA aptamers only bind DA
+    # SERO: {DA: 0.0, SERO: 1.0}    # SERO aptamers only bind SERO
+    # CTRL: {DA: 0.0, SERO: 0.0}    # Control must be signal-free for differential subtraction
+  # Channel-specific aptamer counts (tri-channel architecture)
+  # N_sites_da: 1.0e9               # Aptamer sites for DA channel
+  # N_sites_sero: 1.0e9             # Aptamer sites for SERO channel
+  # N_sites_ctrl: 0                 # No aptamers on control channel
+  enable_molecular_noise: true    # Enable Poisson shot noise
+  binding_stateful: true    # Carry bound occupancy across symbols (applies when ISI is enabled)
+  # channel_distances:
+    # DA: 100.0                    # µm from organoid
+    # SERO: 100.0                  # µm from organoid
+    # CTRL: 100.0                  # µm from organoid
+  # monte_carlo_trials: 10         # monte-carlo trials for analysis
+  show_progress: true            # Show progress bars
+  verbose: true                # Enable verbose output
+
+# -------- Dashboard launch safety prompts --------
+dashboard:
+  nm_warning_threshold: 1000000       # High Nm values are allowed after confirmation
+  nm_hard_safety_max: 1000000000000   # Numerical crash guard, not a scientific limit
+  distance_warning_threshold_um: 250  # Above the built-in LoD grid; longer custom grids require confirmation
+  distance_hard_safety_max_um: 10000  # Numerical crash guard for accidental huge values
+  max_distance_grid_points: 60        # Above the built-in all-mode grid; larger sweeps require confirmation
+  dynamic_total_samples_warning_threshold: 100000000000  # Above built-in production; very large jobs require confirmation
+
+# -------- Enhanced Analysis Options --------
+analysis:
+  # use_effective_data_rate: false     # Use (1-SER) factor in data rate calculations
+  # enhanced_noise_model: false       # Enable configurable noise parameters
+  # timeout_retry_enabled: true       # Enable timeout retry logic
+  # pre_submission_ci_check: true     # Skip job submission when CI already satisfied
+  anchor_distance_um: 45           # Optional global anchor for device/guard sweeps
+  # device_anchor_distance_um: 75    # Optional override for device FoM anchor only
+  isi_anchor_distance_um: 45       # Optional override for Stage-4 guard anchor only
+  allow_ts_exceed: true  # do not abort the LoD row when Ts gets large
+  ts_cap_s: 0            # 0 disables the cap; or set a very high value
+  guard_samples_cap: 0  # skip guard sweeps above this per-seed sample count; 0 disables the cap
+  calibration_sequence_policy: auto  # auto: mixed when ISI+stateful, constant otherwise
+  # calibration_warmup_symbols: 0.1  # fraction (0-1) or absolute count for mixed-sequence warmup
+  stage4_frontier_guard_count: 6
+  stage4_frontier_sequence_length: 500
+  stage4_grid_sequence_length: 200
+  stage4_grid_seed_count: 3
+  stage4_isi_anchor_mode: fixed  # target_ser | fixed
+  # Stage-4 guard candidates for trade-off/frontier analysis (non-negative).
+  stage4_guard_values_tradeoff: [0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 6.0, 8.0]
+  # Allow negative guard factors in Stage-4 (default: false)
+  stage4_allow_negative_guard: false
+  # Stage-4 max Ts cap (seconds). 0 disables; 600 = 10 minutes.
+  stage4_guard_max_ts: 600
+  # Optional fixed Nm for Stage-4 (leave null to use LoD at anchor distance)
+  # stage4_fixed_nm: 12000
+  # Stage-4 distance policy: lod_grid | config_grid | prefer_config | prefer_config_if_short
+  stage4_distance_policy: prefer_config_if_short
+  # Stage-4 symbol period policy: diffusion | diffusion_binding
+  stage4_symbol_period_policy: diffusion_binding
+  # Binding decay factor (in tau) when symbol_period_policy includes binding
+  binding_tau_factor: 5.0

@@ -1,0 +1,40 @@
+# Local Python environments
+.venv/
+venv/
+.env/
+.env
+.env.*
+!.env.example
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Test, type-checker, and tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.playwright-mcp/
+.ipynb_checkpoints/
+*.egg-info/
+build/
+dist/
+tmp/
+
+# Generated simulator outputs
+results/
+/PRODUCTION/
+
+# Streamlit local state and secrets
+.streamlit/secrets.toml
+.streamlit/credentials.toml
+
+# Local editor and OS files
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store
