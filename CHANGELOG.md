@@ -2,6 +2,17 @@
 
 All notable changes to MC-BRIDGE are documented here. The project follows [Semantic Versioning](https://semver.org/).
 
+## [1.0.1]
+
+### Fixed
+
+- Made dashboard and stage-control tests portable across Windows and Linux.
+- Preserved raw transcript line endings consistently across supported platforms.
+
+### Notes
+
+- This patch does not change simulator models, numerical calculations, configuration behaviour, or scientific outputs.
+
 ## [1.0.0]
 
 ### Added
@@ -26,4 +37,5 @@ All notable changes to MC-BRIDGE are documented here. The project follows [Seman
 - v1.0.0 is prepared for distribution as a GitHub source release and supports editable installation from a cloned checkout.
 - The public base intentionally excludes simulator-paper/SP workflows, manuscript evidence, generated results, and internal development-only assets.
 
+[1.0.1]: https://github.com/athan614/MC-BRIDGE_Simulator/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/athan614/MC-BRIDGE_Simulator/releases/tag/v1.0.0

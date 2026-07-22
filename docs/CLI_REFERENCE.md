@@ -10,7 +10,7 @@ This guide covers the stable v1.0 command surface. Run a command with `--help` f
 | `mc-bridge-pipeline` | `analysis.run_pipeline:main` | Multi-stage orchestration, derived analyses, figures, and tables. |
 | `mc-bridge-dashboard` | `analysis.dashboard.launcher:main` | Local Streamlit control panel. |
 
-Each command supports `--version` and reports `MC-BRIDGE 1.0.0` for this release.
+Each command supports `--version` and reports `MC-BRIDGE 1.0.1` for this release.
 
 ## Core runner
 

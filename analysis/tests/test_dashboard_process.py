@@ -66,7 +66,7 @@ def test_core_dashboard_launch_stays_on_core_runner() -> None:
 
     command = build_command(spec)
 
-    assert command[2].endswith("analysis\\run_core_stages.py")
+    assert Path(command[2]) == process.PROJECT_ROOT / "analysis" / "run_core_stages.py"
     assert "--with-ctrl" in command
     assert "--disable-isi" in command
     assert "--ablation" not in command
@@ -126,7 +126,7 @@ def test_build_command_preserves_explicit_zero_target_ci_for_core_runner(monkeyp
 
     command = build_command(LaunchSpec(stage_ids=(1,), modes=("Hybrid",), ablation="on", target_ci=0.0))
 
-    assert command[2].endswith("analysis\\run_core_stages.py")
+    assert Path(command[2]) == process.PROJECT_ROOT / "analysis" / "run_core_stages.py"
     assert "--target-ci" in command
     assert command[command.index("--target-ci") + 1] == "0"
 
@@ -329,7 +329,7 @@ def test_hybrid_hds_stage_stays_on_core_runner() -> None:
 
     command = build_command(spec)
 
-    assert command[2].endswith("analysis\\run_core_stages.py")
+    assert Path(command[2]) == process.PROJECT_ROOT / "analysis" / "run_core_stages.py"
     assert command[command.index("--run-stages") + 1] == "2,12,3"
 
 
@@ -369,7 +369,7 @@ def test_pipeline_dashboard_launch_collects_required_stage_flags() -> None:
 
     command = build_command(spec)
 
-    assert command[2].endswith("analysis\\run_pipeline.py")
+    assert Path(command[2]) == process.PROJECT_ROOT / "analysis" / "run_pipeline.py"
     assert "--num-seeds" not in command
     assert "--sequence-length" not in command
     assert "--supplementary" not in command
@@ -390,7 +390,7 @@ def test_dashboard_mixed_core_and_post_stage_launch_uses_pipeline_runner() -> No
 
     command = build_command(spec)
 
-    assert command[2].endswith("analysis\\run_pipeline.py")
+    assert Path(command[2]) == process.PROJECT_ROOT / "analysis" / "run_pipeline.py"
     assert command[command.index("--run-stages") + 1] == "1,2,3,8,10,11"
     assert command[command.index("--preset") + 1] == "production"
     assert "--supplementary" not in command
@@ -406,7 +406,7 @@ def test_pipeline_dashboard_launch_supports_ablation_parallel() -> None:
 
     command = build_command(spec)
 
-    assert command[2].endswith("analysis\\run_pipeline.py")
+    assert Path(command[2]) == process.PROJECT_ROOT / "analysis" / "run_pipeline.py"
     assert "--ablation-parallel" in command
 
 
@@ -420,7 +420,7 @@ def test_core_dashboard_launch_forwards_ablation_parallel_hint() -> None:
 
     command = build_command(spec)
 
-    assert command[2].endswith("analysis\\run_core_stages.py")
+    assert Path(command[2]) == process.PROJECT_ROOT / "analysis" / "run_core_stages.py"
     assert "--ablation-parallel" in command
 
 
@@ -483,7 +483,7 @@ def test_pipeline_dashboard_launch_supports_isi_parallel_controls_when_isi_enabl
 
     command = build_command(spec)
 
-    assert command[2].endswith("analysis\\run_pipeline.py")
+    assert Path(command[2]) == process.PROJECT_ROOT / "analysis" / "run_pipeline.py"
     assert "--baseline-isi" in command
     assert command[command.index("--baseline-isi") + 1] == "on"
     assert "--isi-ablation" in command
@@ -502,7 +502,7 @@ def test_pipeline_dashboard_launch_omits_isi_parallel_controls_when_isi_disabled
 
     command = build_command(spec)
 
-    assert command[2].endswith("analysis\\run_pipeline.py")
+    assert Path(command[2]) == process.PROJECT_ROOT / "analysis" / "run_pipeline.py"
     assert "--baseline-isi" in command
     assert command[command.index("--baseline-isi") + 1] == "off"
     assert "--isi-ablation" not in command

@@ -67,7 +67,7 @@ def test_stage08_execute_propagates_logdir_and_fsync_flags() -> None:
     assert context.commands
     command = context.commands[0]
     assert "--logdir" in command
-    assert command[command.index("--logdir") + 1].endswith("results\\logs\\custom")
+    assert Path(command[command.index("--logdir") + 1]) == Path("results/logs/custom")
     assert "--fsync-logs" in command
     assert "--no-log" not in command
 
@@ -140,7 +140,7 @@ def test_stage09_ts_jobs_propagate_logdir_and_fsync_flags() -> None:
     assert "--correlation-mode" in command
     assert command[command.index("--correlation-mode") + 1] == "measured"
     assert "--logdir" in command
-    assert command[command.index("--logdir") + 1].endswith("results\\logs\\custom")
+    assert Path(command[command.index("--logdir") + 1]) == Path("results/logs/custom")
     assert "--fsync-logs" in command
     assert "--no-log" not in command
 
@@ -285,7 +285,7 @@ def test_stage09_merge_replot_propagates_logdir_and_fsync_flags(tmp_path: Path) 
     assert context.commands
     command = context.commands[0]
     assert "--logdir" in command
-    assert command[command.index("--logdir") + 1].endswith("results\\logs\\custom")
+    assert Path(command[command.index("--logdir") + 1]) == Path("results/logs/custom")
     assert "--fsync-logs" in command
     assert "--no-log" not in command
 

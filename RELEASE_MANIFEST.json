@@ -63,8 +63,8 @@
     },
     {
       "path": "analysis/common/run_transcript.py",
-      "sha256": "f347b12cfe2cdc301c0f938a202b0ccc15001c8f297ccb0e7907c4b37604eb05",
-      "size_bytes": 26618
+      "sha256": "452ae1d2adcb3e3580594eceb7807d80532470851d274af5107c59752ec2fda2",
+      "size_bytes": 26630
     },
     {
       "path": "analysis/common/stage_metadata.py",
@@ -533,8 +533,8 @@
     },
     {
       "path": "analysis/tests/test_dashboard_process.py",
-      "sha256": "22639cd390a2496bc10660de37c04ab4e1022b5b76fb091bba213710c86eb30b",
-      "size_bytes": 69607
+      "sha256": "4d8ae7b64ae5b4a8178a71b87f2fa7e5e5151c4b4ec428eb0dbc8798871a9ad9",
+      "size_bytes": 69832
     },
     {
       "path": "analysis/tests/test_dashboard_progress_view.py",
@@ -623,8 +623,8 @@
     },
     {
       "path": "analysis/tests/test_run_transcript.py",
-      "sha256": "30ca9cb0856f69a7f180164a0d95533567570a578fdbd01aaa50912c01c9410d",
-      "size_bytes": 9722
+      "sha256": "c38688afc331491921515a77322583099d196b72a8867eef2c9e2c1355b25b69",
+      "size_bytes": 9720
     },
     {
       "path": "analysis/tests/test_selection_services.py",
@@ -648,8 +648,8 @@
     },
     {
       "path": "analysis/tests/test_stage08_stage09_control_wiring.py",
-      "sha256": "861442f6798b8b1816f4c9d13986139119d9668182b88c51adbea22099f653b1",
-      "size_bytes": 15420
+      "sha256": "c8f880703d108485bcdc5d1f704b8377cfac5aae383c268567fb91c965d674b4",
+      "size_bytes": 15429
     },
     {
       "path": "analysis/tests/test_stage09_ts_helpers.py",
@@ -718,12 +718,12 @@
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "757c216c48bd09f0b3111a115c9aa417abc1bfde777704a010198a3f31442620",
-      "size_bytes": 2030
+      "sha256": "c4f26f3f0d404290540756ac004ff9a0335579fc2b858991b2dccfff358b228e",
+      "size_bytes": 2423
     },
     {
       "path": "CITATION.cff",
-      "sha256": "a7025af63c3f4cb799b65cc18cf99902a6f81149910a98dab69421280f3fea97",
+      "sha256": "666f5e66a06461624cefb158b47082cbe20dd1ba9ba7c3eb7e135218fb829e25",
       "size_bytes": 736
     },
     {
@@ -738,7 +738,7 @@
     },
     {
       "path": "docs/CLI_REFERENCE.md",
-      "sha256": "3ce8264fcb13660529d7357640573fc921f972751692d36890cc1c79fe38af82",
+      "sha256": "e28590c4995ff7344a6a3a2d9f81b6b0638d052edc9241e0fbc33b4a77c2f202",
       "size_bytes": 6498
     },
     {
@@ -773,22 +773,22 @@
     },
     {
       "path": "docs/MC-BRIDGE_User_Manual_v1.0.docx",
-      "sha256": "28b0efcec4c4289342a1aec339b19063ecb02e7963b21523504153cdc62d22e6",
-      "size_bytes": 1486060
+      "sha256": "8870ae51e1f23dfe1b45ccc5c00515edf0925a81756b655b6345a4b2991e8f29",
+      "size_bytes": 1486290
     },
     {
       "path": "docs/MC-BRIDGE_User_Manual_v1.0.pdf",
-      "sha256": "57cb42491783da5ce0982fdc02ec0cd14a3fd0e22324e301c21c39b83f0cdb39",
-      "size_bytes": 1278226
+      "sha256": "c1e27225b3a1f069a35c93143ea59ef674c2819c6f7872703b389453909c4590",
+      "size_bytes": 1304804
     },
     {
       "path": "docs/USER_MANUAL.md",
-      "sha256": "0f3f7a824de81411ea19e1d3ffe551439201bec1241d810c5ba07435f3a36671",
+      "sha256": "982084556cfa9c96ef6e7944e6f2f7d0d63a0f03bc833631e2914535b8d802e1",
       "size_bytes": 46421
     },
     {
       "path": "docs/VERSIONING.md",
-      "sha256": "4616c0238ea65907c868e6bc62731189fadd2b5bc9e07eb59927ede775e6ffeb",
+      "sha256": "7d1e851843911ceb631073218abf383ff829bb23eb1e8e1e70f001ddd0bb5c7d",
       "size_bytes": 1488
     },
     {
@@ -818,7 +818,7 @@
     },
     {
       "path": "mc_bridge/_version.py",
-      "sha256": "3a75822439f73f7435659144fa3a3edf039b531d2966bc87a92dbe6bbe03ffba",
+      "sha256": "3694b63e6efe20bb7340a3dd4715b566fc98d370d91a1fed64956d65ea38d35d",
       "size_bytes": 87
     },
     {
@@ -828,7 +828,7 @@
     },
     {
       "path": "README.md",
-      "sha256": "954ce6a0de6dd2568f70870731f61770a2b66165aef2ffc0eac0442a391408a3",
+      "sha256": "0e2ff30dfcd275d21cefac8c841fe999c5f43c007fc590d8971b7ea220883063",
       "size_bytes": 13571
     },
     {
@@ -1038,6 +1038,6 @@
     }
   ],
   "schema": "mc_bridge_release_manifest.v1",
-  "total_bytes": 8104141,
-  "version": "1.0.0"
+  "total_bytes": 8131586,
+  "version": "1.0.1"
 }

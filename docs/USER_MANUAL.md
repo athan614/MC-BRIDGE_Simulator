@@ -1,6 +1,6 @@
 # MC-BRIDGE User Manual
 
-**Version:** 1.0.0  
+**Version:** 1.0.1  
 **Updated:** July 2026  
 **License:** MIT
 
@@ -162,7 +162,7 @@ python -m pip check
 Each MC-BRIDGE command should print:
 
 ```text
-MC-BRIDGE 1.0.0
+MC-BRIDGE 1.0.1
 ```
 
 Run the deterministic receiver check:
@@ -614,7 +614,7 @@ MC-BRIDGE assigns deterministic streams to symbols, release counts, binding even
 
 ## 8. Develop and extend MC-BRIDGE
 
-MC-BRIDGE supports source-tree extensions. Version 1.0.0 does not define an external plug-in ABI or package entry-point interface.
+MC-BRIDGE supports source-tree extensions. Version 1.0.1 does not define an external plug-in ABI or package entry-point interface.
 
 ### 8.1 Runtime call path
 

@@ -14,7 +14,7 @@ The single source of the runtime version is `mc_bridge/_version.py`. Hatch reads
 4. README and user-manual release labels
 5. the Git tag (`vMAJOR.MINOR.PATCH`) and GitHub release title
 
-The prepared release version is **1.0.0**. Publish it with tag **v1.0.0** so the source, tag, and GitHub release title agree.
+The prepared release version is **1.0.1**. Publish it with tag **v1.0.1** so the source, tag, and GitHub release title agree.
 
 ## Compatibility
 
@@ -22,4 +22,4 @@ Public v1 variables use the `MC_BRIDGE_` prefix. The runtime mirrors those varia
 
 ## Distribution model
 
-v1.0.0 is prepared as a GitHub source release. The supported installation path is a cloned checkout with an editable install (`python -m pip install -e .` or `python -m pip install -e ".[ui]"`). This preserves the repository-local configuration, analysis modules, and generated `results/` workspace used by the release workflows.
+v1.0.1 is prepared as a GitHub source release. The supported installation path is a cloned checkout with an editable install (`python -m pip install -e .` or `python -m pip install -e ".[ui]"`). This preserves the repository-local configuration, analysis modules, and generated `results/` workspace used by the release workflows.

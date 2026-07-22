@@ -180,7 +180,7 @@ class RunTranscriptRecorder:
         self._lock = threading.RLock()
         self._transcript_lock = threading.RLock()
         self._manifest_lock = threading.RLock()
-        self._raw_handle = paths.raw_path.open("a", encoding="utf-8", buffering=1)
+        self._raw_handle = paths.raw_path.open("a", encoding="utf-8", buffering=1, newline="")
         self._events_handle = paths.events_path.open("a", encoding="utf-8", buffering=1)
         self._transcript_handle = paths.transcript_path.open("a", encoding="utf-8", buffering=1)
         self._line_buffers: Dict[str, str] = {"stdout": "", "stderr": ""}

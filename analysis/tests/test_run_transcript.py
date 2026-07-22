@@ -29,7 +29,7 @@ def test_run_transcript_bundle_captures_raw_stream_and_progress(tmp_path, monkey
     events = [json.loads(line) for line in recorder.paths.events_path.read_text(encoding="utf-8").splitlines()]
     manifest = json.loads(recorder.paths.manifest_path.read_text(encoding="utf-8"))
 
-    assert b"step 1\rstep 2\r\n" in raw_bytes
+    assert raw_bytes == b"step 1\rstep 2\n"
     assert "step 2" in transcript_text
     assert "LoD @ 65um: 25/100 (25.0%)" in transcript_text
     assert any(event["type"] == "create_task" for event in events)

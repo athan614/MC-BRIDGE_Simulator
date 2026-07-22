@@ -2,7 +2,7 @@
 
 **A Modular Receiver-Chain Simulation Framework for OECT-Based Molecular Communication**
 
-[![Version](https://img.shields.io/badge/version-1.0.0-1f6feb)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.0.1-1f6feb)](CHANGELOG.md)
 [![Python](https://img.shields.io/badge/python-3.11--3.13-3776ab)](pyproject.toml)
 [![License](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE)
 [![CI](https://github.com/athan614/MC-BRIDGE_Simulator/actions/workflows/ci.yml/badge.svg)](https://github.com/athan614/MC-BRIDGE_Simulator/actions/workflows/ci.yml)
@@ -86,7 +86,7 @@ mc-bridge-pipeline --version
 mc-bridge-dashboard --version
 ```
 
-All three commands should report `MC-BRIDGE 1.0.0`.
+All three commands should report `MC-BRIDGE 1.0.1`.
 
 ## Five-minute quick start
 
@@ -99,7 +99,7 @@ python examples/quickstart.py
 Expected output:
 
 ```text
-MC-BRIDGE 1.0.0
+MC-BRIDGE 1.0.1
 mode=MoSK symbols=8 SER=0
 ```
 
@@ -257,4 +257,4 @@ MC-BRIDGE is released under the [MIT License](LICENSE).
 
 ## Status
 
-Prepared release version: **1.0.0** (publish with tag **v1.0.0**). See [CHANGELOG.md](CHANGELOG.md) for release notes.
+Prepared release version: **1.0.1** (publish with tag **v1.0.1**). See [CHANGELOG.md](CHANGELOG.md) for release notes.
