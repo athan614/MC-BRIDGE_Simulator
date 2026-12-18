@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import pytest
 import yaml
 
 from analysis.dashboard.launch_safety import (
+    AVOGADRO,
     RELEASE_OVERLAP_CHOICE_ID,
     DashboardSafetyLimits,
+    _instantaneous_peak_concentration_m,
     evaluate_launch_safety,
     safety_limits_from_config,
 )
@@ -1413,3 +1416,56 @@ def test_safety_limits_from_config_validates_relationships() -> None:
         safety_limits_from_config({"dashboard": {"gamma_release_tail_quantile": 0.95}}).gamma_release_tail_quantile
         == pytest.approx(0.95)
     )
+
+
+def test_binding_peak_concentration_doubles_with_reflecting_plane() -> None:
+    config = _scientific_config()
+    nt_cfg = config["neurotransmitters"]["DA"]
+    free_space = _instantaneous_peak_concentration_m(nm=5000, distance_um=45.0, nt_cfg=nt_cfg, config=config)
+
+    d_eff = 4.9e-10 / 1.6**2
+    distance_m = 45.0e-6
+    diffusion_term = distance_m**2 / (4.0 * d_eff)
+    t_peak = (-1.5 + math.sqrt(2.25 + 4.0 * 0.01 * diffusion_term)) / (2.0 * 0.01)
+    expected = (
+        5000
+        * math.exp(-diffusion_term / t_peak - 0.01 * t_peak)
+        / (0.2 * (4.0 * math.pi * d_eff * t_peak) ** 1.5)
+        / (AVOGADRO * 1000.0)
+    )
+    assert free_space == pytest.approx(expected, rel=1e-12)
+
+    for boundary in ("free_space", None):
+        explicit = dict(config, transport={"boundary": boundary})
+        assert _instantaneous_peak_concentration_m(nm=5000, distance_um=45.0, nt_cfg=nt_cfg, config=explicit) == free_space
+
+    plane = dict(config, transport={"boundary": "reflecting_plane"})
+    assert _instantaneous_peak_concentration_m(nm=5000, distance_um=45.0, nt_cfg=nt_cfg, config=plane) == 2.0 * free_space
+
+
+def test_binding_regime_guard_applies_reflecting_plane_factor() -> None:
+    config = _scientific_config()
+    k_on = float(config["neurotransmitters"]["DA"]["k_on_M_s"])
+    c_free = _instantaneous_peak_concentration_m(
+        nm=5000, distance_um=45.0, nt_cfg=config["neurotransmitters"]["DA"], config=config
+    )
+    p_free = k_on * c_free * float(config["sim"]["dt_s"])
+    limits = DashboardSafetyLimits(
+        nm_warning_threshold=1_000_000,
+        nm_hard_safety_max=1_000_000_000_000,
+        distance_warning_threshold_um=100,
+        distance_hard_safety_max_um=10_000,
+        max_distance_grid_points=3,
+        binding_step_probability_warning_threshold=1.2 * p_free,
+        binding_step_probability_hard_max=1.5 * p_free,
+    )
+    spec = LaunchSpec(stage_ids=(1,), modes=("Hybrid",), ablation="on")
+    source = "Binding regime DA k_on*C_peak*dt"
+
+    free_report = evaluate_launch_safety(spec, config, limits=limits)
+    assert not any(row["Source"] == source for row in free_report.errors + free_report.warnings)
+
+    plane_config = dict(config, transport={"boundary": "reflecting_plane"})
+    plane_report = evaluate_launch_safety(spec, plane_config, limits=limits)
+    row = next(item for item in plane_report.errors if item["Source"] == source)
+    assert row["Value"] == f"{2.0 * p_free:.6g}"

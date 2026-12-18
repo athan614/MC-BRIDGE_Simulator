@@ -49,6 +49,7 @@ from analysis.dashboard.workspace import (
 )
 from analysis.common.config_runtime import CONFIG_ENV_VAR, resolve_config_path
 from analysis.common.dashboard_cleanup import CLEANUP_MANIFEST_ENV
+from analysis.common.child_process import child_env
 from analysis.common.log_utils import utf8_child_env
 from analysis.common.run_transcript import TRANSCRIPT_PARENT_RUN_ENV, TRANSCRIPT_RUN_ENV, TRANSCRIPT_SESSION_ENV
 
@@ -1435,7 +1436,7 @@ def launch_background_process(spec: LaunchSpec, *, ui_state: dict[str, Any] | No
     progress_path = progress_dir / f"dashboard_progress_{launch_id}.jsonl"
     label = f"Stages {','.join(str(stage_id) for stage_id in spec.normalized_stage_ids())}"
     creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-    env = utf8_child_env()
+    env = child_env(utf8_child_env())
     if spec.config_path:
         env[CONFIG_ENV_VAR] = str(resolve_config_path(spec.config_path))
     else:

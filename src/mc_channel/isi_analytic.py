@@ -52,6 +52,7 @@ def window_coefficients(
     k_max: int = 200,
     nt_name: str = "DA",
     stop_early: bool = True,
+    window_start_s: float | None = None,
 ) -> np.ndarray:
     """
     Return decision-window coefficients h_k(r, Ts, W).
@@ -62,8 +63,9 @@ def window_coefficients(
         h_k = (1 / W) * integral [p_rel * Gbar](r, t + k Ts) dt
 
     over the tail-anchored decision window t in [Ts - W, Ts]. The same finite
-    release profile and point or square-area observer configured for the
-    production transport path are used here.
+    release profile, point or square-area observer, and boundary configured
+    for the production transport path are used here. ``window_start_s`` moves
+    the window to t in [start, start + W] for the offset readout anchor.
     """
     sim_cfg = cfg.get("sim", {})
     dt = float(sim_cfg.get("dt_s", 0.01))
@@ -79,7 +81,10 @@ def window_coefficients(
     max_ref = 0.0
 
     for k in range(int(max(0, k_max)) + 1):
-        t0 = k * Ts + (Ts - win_s)
+        if window_start_s is None:
+            t0 = k * Ts + (Ts - win_s)
+        else:
+            t0 = k * Ts + float(window_start_s)
         t_abs = t0 + t_local
         unit_concentration = finite_burst_concentration(
             1.0,
@@ -129,6 +134,17 @@ def tail_threshold_isi_memory_symbols(
     if not math.isfinite(float(eps)) or float(eps) <= 0.0:
         eps = 1e-3
 
+    # The offset readout anchor evaluates the coefficients on its own interval.
+    # Other anchors call window_coefficients exactly as before.
+    detection = cfg.get("detection", {})
+    window_kwargs: Dict[str, Any] = {}
+    if (
+        isinstance(detection, dict)
+        and str(detection.get("decision_window_anchor", "")).strip().lower() == "offset"
+        and detection.get("decision_window_start_s") is not None
+    ):
+        window_kwargs["window_start_s"] = float(detection["decision_window_start_s"])
+
     try:
         selected_memory: list[int] = []
         for channel in active_transmitter_channels(cfg):
@@ -141,6 +157,7 @@ def tail_threshold_isi_memory_symbols(
                 k_max=cap,
                 nt_name=channel,
                 stop_early=False,
+                **window_kwargs,
             )
             coeffs_arr = np.asarray(coeffs, dtype=float)
             if coeffs_arr.size < 2 or not np.isfinite(coeffs_arr).any():

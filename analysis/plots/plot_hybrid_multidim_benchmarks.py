@@ -23,6 +23,13 @@ missing inputs are reported instead of replaced with fabricated data.
 
 from __future__ import annotations
 
+if not __package__:  # Run by path: this checkout goes first on the import path.
+    import sys
+    from pathlib import Path
+    _CHECKOUT_ROOT = str(next(p for p in Path(__file__).resolve().parents if (p / "analysis" / "__init__.py").is_file()))
+    if sys.path[:1] != [_CHECKOUT_ROOT]:
+        sys.path.insert(0, _CHECKOUT_ROOT)
+
 import math
 import sys
 from pathlib import Path
@@ -43,7 +50,6 @@ from matplotlib.lines import Line2D
 
 # Project root & imports
 project_root = Path(__file__).resolve().parents[2]
-sys.path.append(str(project_root))
 
 from analysis.common.config_runtime import resolve_config_path
 from analysis.common.ieee_plot_style import apply_ieee_style
@@ -635,7 +641,6 @@ def main() -> None:
         and all(c in hds_grid.columns for c in ["distance_um", "ser"]) \
         and _nm_col(hds_grid) is not None:
         # Build a 2-D heatmap over (Nm, distance)
-        print("📊 Using 2D HDS grid for enhanced visualization")
         nmcol = _nm_col(hds_grid)
         df = hds_grid.copy()
         df[nmcol] = pd.to_numeric(df[nmcol], errors="coerce")
@@ -667,7 +672,19 @@ def main() -> None:
 
         g_csk = df.pivot_table(index="distance_um", columns=nmcol, values=csk_col, aggfunc="median")
 
-        if g.size > 0:
+        # A surface with contours needs the three pivots on one grid in which at least one
+        # distance holds two molecule counts and at least one molecule count holds two
+        # distances. Stage 02B writes one molecule count per distance after a finished LoD
+        # search: one row for one distance, and for several distances a grid with a single
+        # filled cell per row, which gives no surface either.
+        filled = g.notna()
+        spans_both_axes = (
+            min(g.shape) >= 2
+            and bool((filled.sum(axis=1) >= 2).any())
+            and bool((filled.sum(axis=0) >= 2).any())
+        )
+        if spans_both_axes and g_mosk.shape == g.shape and g_csk.shape == g.shape:
+            print("📊 Using 2D HDS grid for enhanced visualization")
             # Coordinate grids
             X = g.columns.values.astype(float)
             Y = g.index.values.astype(float)
@@ -731,9 +748,20 @@ def main() -> None:
             )
             axA.clabel(cs_total, inline=True, fontsize=8, fmt="%.3f")
         else:
-            axA.set_title("(A) HDS Grid (insufficient data)")
-            axA.text(0.5, 0.5, "Insufficient grid data for heatmap", 
-                    ha="center", va="center", transform=axA.transAxes)
+            no_surface = (
+                "[note] hybrid_hds_grid.csv gives no surface: total, MoSK and CSK error rates are needed "
+                "on a grid in which at least one distance has two molecule counts and at least one "
+                "molecule count has two distances "
+                f"(found {n_dist} distance(s), {n_nm} molecule count(s), {int(filled.to_numpy().sum())} point(s))"
+            )
+            if comp is not None:
+                print(f"{no_surface}; panel (A) shows the component curves of ser_vs_nm_hybrid.csv instead.")
+                _plot_hds(axA, comp)
+            else:
+                print(f"{no_surface}; panel (A) stays empty.")
+                axA.set_title("(A) HDS Grid (insufficient data)")
+                axA.text(0.5, 0.5, "Insufficient grid data for heatmap",
+                        ha="center", va="center", transform=axA.transAxes)
     else:
         # Fallback to 1D component curves if available
         if comp is not None:

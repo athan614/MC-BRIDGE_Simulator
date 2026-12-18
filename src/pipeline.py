@@ -17,8 +17,13 @@ import multiprocessing as mp
 from collections import defaultdict
 from decimal import Decimal, InvalidOperation
 
-from .mc_channel.transport import finite_burst_concentration, finite_burst_concentration_batch_time
+from .mc_channel.transport import (
+    finite_burst_concentration,
+    finite_burst_concentration_batch_time,
+    resolve_transport_boundary,
+)
 from .mc_channel.isi_analytic import tail_threshold_isi_memory_symbols
+from .mc_detection.algorithms import _window_sample_count
 from .mc_receiver.binding import bernoulli_binding
 from .mc_receiver.oect import oect_trio
 from .mc_receiver.noise import (
@@ -42,6 +47,17 @@ DEFAULT_ELECTRICAL_SAMPLE_RATE_HZ = 200.0
 DEFAULT_MAX_ELECTRICAL_SEQUENCE_SAMPLES = 20_000_000
 DEFAULT_LOW_FREQUENCY_CUTOFF_HZ = 1.0e-3
 RNG_STREAM_SCHEMA_VERSION = "seedsequence_symbols_release_binding_electrical_v1"
+# Decision-window anchors; 'end' is an alias of 'tail'.
+_DECISION_WINDOW_ANCHORS = ('start', 'tail', 'end', 'offset')
+# Decision-window policies with their aliases, compared after strip() and lower().
+_DECISION_WINDOW_FIXED_POLICIES = ('fixed', 'fixed_window', 'seconds')
+_DECISION_WINDOW_FRACTION_POLICIES = ('fraction_of_ts', 'fraction', 'frac', 'tail', 'tail_fraction')
+_DECISION_WINDOW_FULL_POLICIES = ('full_ts', 'full', 'ts')
+_DECISION_WINDOW_POLICIES = (
+    _DECISION_WINDOW_FIXED_POLICIES
+    + _DECISION_WINDOW_FRACTION_POLICIES
+    + _DECISION_WINDOW_FULL_POLICIES
+)
 
 
 def _spawn_sequence_rngs(seed: Any) -> Tuple[Generator, Generator, Generator, Generator]:
@@ -81,6 +97,26 @@ def _resolve_tx_symbols_override(
             )
         symbols[index] = symbol
     return symbols
+
+
+def _resolve_warmup_symbols(pipeline_cfg: Dict[str, Any], *, sequence_length: int) -> int:
+    """Validate ``pipeline.warmup_symbols``, the leading symbols left unscored."""
+
+    raw = pipeline_cfg.get("warmup_symbols")
+    if raw is None:
+        return 0
+    try:
+        count = _integer_count(raw, "pipeline.warmup_symbols")
+    except ValueError as exc:
+        raise ValueError("pipeline.warmup_symbols must be a non-negative integer.") from exc
+    if count < 0:
+        raise ValueError("pipeline.warmup_symbols must be a non-negative integer.")
+    if count >= int(sequence_length):
+        raise ValueError(
+            f"pipeline.warmup_symbols={count} must be smaller than "
+            f"pipeline.sequence_length={int(sequence_length)}."
+        )
+    return count
 
 
 def _rectangular_charge(samples: np.ndarray, start: int, end: int, dt_s: float) -> float:
@@ -429,6 +465,10 @@ def _isi_auto_memory_signature(
         _rounded(clearance_rate),
         tuple(nt_parts),
     )
+    detection_cfg = cfg.get('detection', {}) if isinstance(cfg.get('detection', {}), dict) else {}
+    if str(detection_cfg.get('decision_window_anchor', '')).strip().lower() == 'offset':
+        # The coefficient tail depends on where the window sits in the symbol.
+        signature = signature + ('offset', _rounded(detection_cfg.get('decision_window_start_s')))
     return repr(signature)
 
 
@@ -805,6 +845,78 @@ def to_int(value):
     """Convert value to int, handling scientific notation strings"""
     return _integer_count(value, "value")
 
+def _resolve_decision_window_start_samples(
+    cfg: Dict[str, Any],
+    *,
+    dt: float,
+    n_decision: int,
+    n_symbol: int,
+    requested_samples: int,
+) -> int:
+    """Validate ``detection.decision_window_start_s`` for the ``offset`` anchor.
+
+    The readout interval ``[start, start + W]`` must lie inside one symbol and
+    both edges must fall on the molecular grid ``sim.dt_s`` and on the
+    electrical grid ``noise.sample_rate_Hz``, so the signal and the electrical
+    noise are integrated over exactly the same interval.
+    """
+
+    detection = cfg.get('detection', {})
+    raw = detection.get('decision_window_start_s')
+    if raw is None:
+        raise ValueError(
+            "detection.decision_window_start_s is required when "
+            "detection.decision_window_anchor is 'offset'."
+        )
+    try:
+        start_s = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "detection.decision_window_start_s must be a finite non-negative number."
+        ) from exc
+    if not math.isfinite(start_s) or start_s < 0.0:
+        raise ValueError(
+            "detection.decision_window_start_s must be a finite non-negative number."
+        )
+    if n_decision != requested_samples:
+        raise ValueError(
+            "detection.decision_window_anchor 'offset' uses detection.decision_window_s "
+            f"exactly, but {requested_samples} requested sample(s) resolved to {n_decision}. "
+            "Lower detection.min_decision_samples or lengthen the window."
+        )
+    start_samples = _integer_sample_count(
+        start_s,
+        dt,
+        'detection.decision_window_start_s / sim.dt_s',
+        min_samples=0,
+    )
+    if start_samples + n_decision > n_symbol:
+        raise ValueError(
+            "detection.decision_window_start_s + detection.decision_window_s must not "
+            "exceed pipeline.symbol_period_s "
+            f"(got start={start_samples * dt:g}s, window={n_decision * dt:g}s, "
+            f"symbol_period_s={n_symbol * dt:g}s)."
+        )
+    sample_rate = _resolve_electrical_sample_rate_hz(cfg)
+    for name, duration_s in (
+        ('detection.decision_window_start_s', start_samples * dt),
+        ('detection.decision_window_s', n_decision * dt),
+    ):
+        electrical_samples = duration_s * sample_rate
+        if not math.isclose(
+            electrical_samples,
+            round(electrical_samples),
+            rel_tol=0.0,
+            abs_tol=max(1e-9, 1e-12 * max(abs(electrical_samples), 1.0)),
+        ):
+            raise ValueError(
+                f"{name} must contain an integer number of electrical samples at "
+                f"noise.sample_rate_Hz when detection.decision_window_anchor is 'offset' "
+                f"(got {electrical_samples:.12g} samples)."
+            )
+    return int(start_samples)
+
+
 def _resolve_decision_window(cfg: Dict[str, Any], Ts: float, dt: float) -> float:
     """
     Resolve decision window based on policy: 'fixed', 'fraction_of_Ts', or 'full_Ts'.
@@ -813,25 +925,44 @@ def _resolve_decision_window(cfg: Dict[str, Any], Ts: float, dt: float) -> float
     analytics and Monte Carlo experiments share the same decision window policy.
     The resolved window is written back into ``cfg['detection']['decision_window_s']``
     so downstream code (noise model, logging, plotting) observes a consistent value.
+    The policy is compared after ``strip()`` and ``lower()``; a missing policy means
+    ``fraction_of_ts`` and any other token is refused.
     """
     detection = cfg.setdefault('detection', {})
     pipeline_cfg = cfg.setdefault('pipeline', {})
-    policy = str(detection.get('decision_window_policy', 'fraction_of_ts')).lower()
+    raw_policy = detection.get('decision_window_policy', 'fraction_of_ts')
+    policy = None if raw_policy is None else str(raw_policy).strip().lower()
+    if policy not in _DECISION_WINDOW_POLICIES:
+        raise ValueError(
+            "detection.decision_window_policy must be one of: "
+            f"{', '.join(_DECISION_WINDOW_POLICIES)} (got {raw_policy!r}). "
+            "Omit the key to use fraction_of_ts."
+        )
     fixed_policy = False
     requested_fraction = float('nan')
 
-    if policy in ('full_ts', 'full', 'ts'):
+    # The anchor is normalised once and written back below, so every later
+    # comparison sees the same token.
+    raw_anchor = detection.get('decision_window_anchor', 'start')
+    configured_anchor = 'start' if raw_anchor is None else str(raw_anchor).strip().lower()
+    if configured_anchor not in _DECISION_WINDOW_ANCHORS:
+        raise ValueError(
+            "detection.decision_window_anchor must be one of: "
+            f"{', '.join(_DECISION_WINDOW_ANCHORS)} (got {raw_anchor!r})."
+        )
+
+    if policy in _DECISION_WINDOW_FULL_POLICIES:
         win_s = Ts
-        anchor = detection.get('decision_window_anchor', 'start')
-    elif policy in ('fraction_of_ts', 'fraction', 'frac', 'tail', 'tail_fraction'):
+        anchor = configured_anchor
+    elif policy in _DECISION_WINDOW_FRACTION_POLICIES:
         requested_fraction = float(detection.get('decision_window_fraction', 0.9))
         frac = min(max(requested_fraction, 0.1), 1.0)
         win_s = frac * Ts
         anchor = 'tail'
-    else:  # 'fixed' (legacy)
+    else:  # _DECISION_WINDOW_FIXED_POLICIES
         fixed_policy = True
         win_s = float(detection.get('decision_window_s', Ts))
-        anchor = detection.get('decision_window_anchor', 'start')
+        anchor = configured_anchor
         tolerance = max(1e-9, 1e-12 * max(abs(Ts), 1.0))
         if win_s > Ts + tolerance:
             raise ValueError(
@@ -872,6 +1003,29 @@ def _resolve_decision_window(cfg: Dict[str, Any], Ts: float, dt: float) -> float
     n_decision = max(min_samples, min(requested_samples, n_symbol))
     win_s = n_decision * dt
 
+    # The 'offset' anchor places a fixed window at an explicit start time.
+    if configured_anchor == 'offset':
+        if not fixed_policy:
+            raise ValueError(
+                "detection.decision_window_anchor 'offset' requires "
+                "detection.decision_window_policy: fixed."
+            )
+        start_samples = _resolve_decision_window_start_samples(
+            cfg,
+            dt=dt,
+            n_decision=n_decision,
+            n_symbol=n_symbol,
+            requested_samples=requested_samples,
+        )
+        detection['decision_window_start_s'] = start_samples * dt
+        detection['decision_window_start_samples'] = int(start_samples)
+    elif detection.get('decision_window_start_s') is not None:
+        raise ValueError(
+            "detection.decision_window_start_s is only used with "
+            "detection.decision_window_anchor: offset "
+            f"(resolved anchor: {str(anchor).lower()!r})."
+        )
+
     detection['decision_window_requested_s'] = requested_window_s
     detection['decision_window_requested_samples'] = int(requested_samples)
     detection['decision_window_symbol_samples'] = int(n_symbol)
@@ -882,6 +1036,8 @@ def _resolve_decision_window(cfg: Dict[str, Any], Ts: float, dt: float) -> float
     detection['decision_window_s'] = win_s
     detection['decision_window_samples'] = int(n_decision)
     detection['decision_window_anchor'] = str(anchor).lower()
+    if 'decision_window_policy' in detection:
+        detection['decision_window_policy'] = policy
 
     # The generated interval spans one full symbol, including its tail.
     pipeline_cfg['symbol_period_s'] = Ts
@@ -1442,9 +1598,11 @@ def _single_symbol_currents(
             win_s = cfg['detection'].get('decision_window_s', cfg['pipeline']['symbol_period_s'])
             anchor_token = str(cfg['detection'].get('decision_window_anchor', 'start')).lower()
             tail_mode = anchor_token in ('tail', 'end')
-            n_int = min(int(win_s / dt), n_samples)
+            n_int = min(_window_sample_count(win_s, dt), n_samples)
             if n_int > 1:
                 start = max(n_samples - n_int, 0) if tail_mode else 0
+                if anchor_token == 'offset':
+                    start = int(cfg['detection'].get('decision_window_start_samples', 0))
                 end = start + n_int
                 isi_mass = float(np.trapezoid(isi_da[start:end], dx=dt) + np.trapezoid(isi_sero[start:end], dx=dt))
                 sym_mass = float(np.trapezoid(sym_da[start:end], dx=dt) + np.trapezoid(sym_sero[start:end], dx=dt))
@@ -1490,6 +1648,9 @@ def run_sequence(cfg: Dict[str, Any]) -> Dict[str, Any]:
     
     mod = cfg['pipeline']['modulation']
     L = _positive_integer_count(cfg['pipeline']['sequence_length'], 'pipeline.sequence_length')
+    # Leading symbols that build transport and receptor state but are not scored.
+    warmup_symbols = _resolve_warmup_symbols(cfg['pipeline'], sequence_length=L)
+    transport_boundary = resolve_transport_boundary(cfg)
     _validate_sampling_budget(cfg, sequence_length=L)
     (
         electrical_sample_rate_hz,
@@ -1596,6 +1757,22 @@ def run_sequence(cfg: Dict[str, Any]) -> Dict[str, Any]:
         cfg,
         cfg['pipeline']['symbol_period_s'],
         cfg['sim']['dt_s']
+    )
+    # With the 'offset' anchor the signal and the electrical noise share the
+    # interval [start, start + W] of each symbol. The electrical noise is
+    # stationary, so the charge sigma still depends on W only.
+    offset_window_mode = (
+        str(cfg['detection'].get('decision_window_anchor', 'start')).lower() == 'offset'
+    )
+    offset_window_start_samples = (
+        int(cfg['detection']['decision_window_start_samples']) if offset_window_mode else 0
+    )
+    offset_window_start_s = (
+        float(cfg['detection']['decision_window_start_s']) if offset_window_mode else None
+    )
+    # Other anchors call the noise generator exactly as before (tail window).
+    noise_window_kwargs: Dict[str, Any] = (
+        {'window_start_s': offset_window_start_s} if offset_window_mode else {}
     )
     noise_components: Dict[str, Any] = {}
     sigma_da, sigma_sero = calculate_proper_noise_sigma(cfg, detection_window_s, components_out=noise_components)
@@ -1718,6 +1895,7 @@ def run_sequence(cfg: Dict[str, Any]) -> Dict[str, Any]:
             sample_rate_hz=electrical_sample_rate_hz,
             correlations=electrical_correlations,
             rng=rng_electrical,
+            **noise_window_kwargs,
         )
         electrical_noise_charges_C = np.asarray(
             sequence_noise.total_charges_C, dtype=float
@@ -1741,23 +1919,58 @@ def run_sequence(cfg: Dict[str, Any]) -> Dict[str, Any]:
             return float('nan')
         return float(np.corrcoef(left_finite, right_finite)[0, 1])
 
+    # Generated-noise diagnostics cover the scored symbols only.
+    scored_noise_charges_C = electrical_noise_charges_C[warmup_symbols:]
     rho_da_ctrl_generated = _empirical_correlation(
-        electrical_noise_charges_C[:, 0], electrical_noise_charges_C[:, 2]
+        scored_noise_charges_C[:, 0], scored_noise_charges_C[:, 2]
     )
     rho_sero_ctrl_generated = _empirical_correlation(
-        electrical_noise_charges_C[:, 1], electrical_noise_charges_C[:, 2]
+        scored_noise_charges_C[:, 1], scored_noise_charges_C[:, 2]
     )
     rho_signal_ctrl_generated = float(
         np.nanmean([rho_da_ctrl_generated, rho_sero_ctrl_generated])
     ) if np.any(np.isfinite([rho_da_ctrl_generated, rho_sero_ctrl_generated])) else float('nan')
     rho_cc_generated = _empirical_correlation(
-        electrical_noise_charges_C[:, 0]
-        - ctrl_reference_gain * electrical_noise_charges_C[:, 2],
-        electrical_noise_charges_C[:, 1]
-        - ctrl_reference_gain * electrical_noise_charges_C[:, 2],
+        scored_noise_charges_C[:, 0]
+        - ctrl_reference_gain * scored_noise_charges_C[:, 2],
+        scored_noise_charges_C[:, 1]
+        - ctrl_reference_gain * scored_noise_charges_C[:, 2],
     )
 
+    isi_ratio_count_before = len(metrics_ref.get('isi_ratio_values', []))
+
     for i, s_tx in enumerate(tqdm(tx_symbols, desc=f"Simulating {mod}", disable=cfg.get('disable_progress', False))):
+        if warmup_symbols and i == warmup_symbols:
+            # Warm-up symbols only build transport history and receptor state.
+            # Drop every statistic gathered from them; the per-symbol arrays
+            # (symbols, constellation, MoSK statistics) keep their full length.
+            for samples in (
+                stats_da, stats_sero,
+                stats_charge_da, stats_charge_sero,
+                stats_current_da, stats_current_sero,
+                noise_charge_da_samples, noise_charge_sero_samples,
+                noise_charge_diff_samples, noise_window_samples,
+            ):
+                samples.clear()
+            for grouped in (
+                component_diff_samples,
+                component_single_da_samples,
+                component_single_sero_samples,
+                stats_hybrid_amp_raw_by_class,
+                stats_hybrid_identity_raw_by_class,
+            ):
+                for samples in (grouped or {}).values():
+                    samples.clear()
+            for legacy in (stats_csk_levels_legacy, stats_hybrid_amp_legacy):
+                for samples in (legacy or []):
+                    samples.clear()
+            for running in (stats_csk_levels, stats_hybrid_amp, stats_hybrid_mosk):
+                if running is not None:
+                    running.clear()
+            subsymbol_errors['mosk'] = 0
+            subsymbol_errors['csk'] = 0
+            mosk_correct = 0
+
         ig, ia, ic, Nm_realised, component_traces = _single_symbol_currents(
             int(s_tx),
             tx_history,
@@ -1772,7 +1985,7 @@ def run_sequence(cfg: Dict[str, Any]) -> Dict[str, Any]:
         dt = cfg['sim']['dt_s']
 
         n_total_samples = len(ig)
-        n_detect_samples = min(int(detection_window_s / dt), n_total_samples)
+        n_detect_samples = min(_window_sample_count(detection_window_s, dt), n_total_samples)
 
         if n_detect_samples <= 1:
             raise ValueError(
@@ -1783,6 +1996,7 @@ def run_sequence(cfg: Dict[str, Any]) -> Dict[str, Any]:
         
         anchor_token = str(cfg['detection'].get('decision_window_anchor', 'start')).lower()
         tail_mode = anchor_token in ('tail', 'end')
+        offset_mode = anchor_token == 'offset'
 
         use_ctrl = bool(cfg['pipeline'].get('use_control_channel', True))
         # MoSK remains single-ended; CSK and Hybrid amplitude statistics follow
@@ -1796,6 +2010,18 @@ def run_sequence(cfg: Dict[str, Any]) -> Dict[str, Any]:
         if end_idx <= start_idx:
             start_idx = 0
             end_idx = min(n_detect_samples, n_total_samples)
+        if offset_mode:
+            # The offset window is validated to lie on the grid, so its sample
+            # count is rounded; truncation can drop the last sample.
+            n_detect_samples = min(int(round(detection_window_s / dt)), n_total_samples)
+            start_idx = offset_window_start_samples
+            end_idx = start_idx + n_detect_samples
+            if end_idx > n_total_samples:
+                raise ValueError(
+                    "Offset decision window exceeds the symbol: "
+                    f"start_samples={start_idx}, window_samples={n_detect_samples}, "
+                    f"symbol_samples={n_total_samples}."
+                )
 
         if collect_psd and psd_payload is None and n_total_samples >= 2:
             freq = np.fft.rfftfreq(n_total_samples, d=dt)
@@ -2011,7 +2237,7 @@ def run_sequence(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
             # Integrate the signal on the molecular grid and inject the one
             # sequence-level electrical-noise charge exactly once.
-            if tail_mode:
+            if tail_mode or offset_mode:
                 csk_start = start_idx
                 csk_end = end_idx
             else:
@@ -2120,7 +2346,7 @@ def run_sequence(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
         elif mod == 'Hybrid':
             # Use the calibration decision window for the molecule-type branch.
-            if tail_mode:
+            if tail_mode or offset_mode:
                 raw_start = start_idx
                 raw_end = end_idx
             else:
@@ -2335,10 +2561,17 @@ def run_sequence(cfg: Dict[str, Any]) -> Dict[str, Any]:
         component_sigma_diff = {}
         component_sigma_single = {}
 
-    errors = np.sum(tx_symbols != rx_symbols)
+    # Error counting and every rate below exclude the warm-up symbols.
+    scored_symbols = L - warmup_symbols
+    errors = np.sum(tx_symbols[warmup_symbols:] != rx_symbols[warmup_symbols:])
 
     # Summarize the concentration-domain ISI diagnostic collected per symbol.
     isi_vals = metrics_ref.get('isi_ratio_values', [])
+    if warmup_symbols and len(isi_vals) - isi_ratio_count_before == L:
+        isi_vals = (
+            isi_vals[:isi_ratio_count_before]
+            + isi_vals[isi_ratio_count_before + warmup_symbols:]
+        )
     isi_ratio_mean = float(np.mean(isi_vals)) if len(isi_vals) else float('nan')
     isi_ratio_median = float(np.median(isi_vals)) if len(isi_vals) else float('nan')
     
@@ -2370,9 +2603,11 @@ def run_sequence(cfg: Dict[str, Any]) -> Dict[str, Any]:
             if tx_symbols_override is not None else "rng_symbols"
         ),
         "sequence_length": int(L),
+        "warmup_symbols": int(warmup_symbols),
+        "scored_symbols": int(scored_symbols),
         "errors": int(errors),
-        "SER": errors / L if L > 0 else 0,
-        "ser": errors / L if L > 0 else 0,
+        "SER": errors / scored_symbols if scored_symbols > 0 else 0,
+        "ser": errors / scored_symbols if scored_symbols > 0 else 0,
         "stats_da": stats_da,
         "stats_sero": stats_sero,
         "stats_charge_da": stats_charge_da,
@@ -2534,8 +2769,13 @@ def run_sequence(cfg: Dict[str, Any]) -> Dict[str, Any]:
         'electrical_sequence_duration_s': float(
             L * float(cfg['pipeline']['symbol_period_s'])
         ),
-        'electrical_noise_window_anchor': 'tail',
+        'electrical_noise_window_anchor': 'offset' if offset_window_mode else 'tail',
         'electrical_noise_window_s': float(detection_window_s),
+        'detection_window_anchor': str(detection_cfg.get('decision_window_anchor', '')),
+        'detection_window_start_s': (
+            float(offset_window_start_s) if offset_window_mode else float('nan')
+        ),
+        'transport_boundary': str(transport_boundary),
         'electrical_low_frequency_cutoff_Hz': float(
             electrical_psd_spec.low_frequency_cutoff_hz
         ),
@@ -2728,15 +2968,17 @@ def run_sequence(cfg: Dict[str, Any]) -> Dict[str, Any]:
     if mod == 'Hybrid':
         mosk_errors = int(subsymbol_errors.get('mosk', 0))
         csk_errors = int(subsymbol_errors.get('csk', 0))
-        mosk_ser = (mosk_errors / L) if L > 0 else float('nan')
-        csk_ser = (csk_errors / L) if L > 0 else float('nan')
-        mosk_exposure_frac = (mosk_correct / L) if L > 0 else 0.0
+        mosk_ser = (mosk_errors / scored_symbols) if scored_symbols > 0 else float('nan')
+        csk_ser = (csk_errors / scored_symbols) if scored_symbols > 0 else float('nan')
+        mosk_exposure_frac = (mosk_correct / scored_symbols) if scored_symbols > 0 else 0.0
         conditional_csk_ser = (csk_errors / mosk_correct) if mosk_correct > 0 else float('nan')
         bits_per_symbol_csk_branch = 1.0
         correct_csk = max(mosk_correct - csk_errors, 0)
-        bits_csk_realized = (correct_csk / L * bits_per_symbol_csk_branch) if L > 0 else 0.0
-        bits_mosk_realized = (1.0 - mosk_ser) if L > 0 else float('nan')
-        if L == 0:
+        bits_csk_realized = (
+            correct_csk / scored_symbols * bits_per_symbol_csk_branch
+        ) if scored_symbols > 0 else 0.0
+        bits_mosk_realized = (1.0 - mosk_ser) if scored_symbols > 0 else float('nan')
+        if scored_symbols == 0:
             bits_csk_realized = float('nan')
 
         result['mosk_sigma_diff_used'] = float(sigma_diff_mosk)

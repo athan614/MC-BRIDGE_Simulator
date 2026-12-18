@@ -27,6 +27,12 @@ if str(project_root) not in sys.path:
 
 TreePrinter = Callable[[str], None]
 
+# Folders, relative to the project root, that hold detector-threshold files:
+# results/data, where the analysis backend writes them (_thresholds_filename),
+# and results/cache, the folder these commands searched before; both are
+# listed and cleared.
+THRESHOLD_CACHE_DIRS: Tuple[Path, ...] = (Path("results") / "data", Path("results") / "cache")
+
 
 @dataclass(frozen=True)
 class StageDefinition:
@@ -58,7 +64,10 @@ STAGE_REGISTRY: Dict[str, StageDefinition] = {
         id="1",
         name="SER vs Nm",
         description="Monte Carlo SER curves per modulation mode.",
-        csv_patterns=("results/data/ser_vs_nm*.csv",),
+        csv_patterns=(
+            "results/data/ser_vs_nm*.csv",
+            "results/data/noise_only_*.csv",
+        ),
         cache_patterns=(
             "results/cache/*/ser_vs_nm_*",
             "results/cache/*/ser_vs_nm*/**",
@@ -68,12 +77,20 @@ STAGE_REGISTRY: Dict[str, StageDefinition] = {
             "results/cache/*/ser_refine*/**",
             "results/cache/*/transport_*/**/ser_refine*/**",
         ),
+        extra_patterns=(
+            # Metadata sidecars of the tables, and the zero-signal noise resume record.
+            "results/data/ser_vs_nm*.csv.meta.json",
+            "results/data/noise_only_*.meta.json",
+        ),
     ),
     "2": StageDefinition(
         id="2",
         name="LoD vs distance",
         description="LoD grid search and validation.",
-        csv_patterns=("results/data/lod_vs_distance_*.csv",),
+        csv_patterns=(
+            "results/data/lod_vs_distance_*.csv",
+            "results/data/ser_snr_vs_distance_*.csv",
+        ),
         cache_patterns=(
             "results/cache/*/lod_state/**",
             "results/cache/*/transport_*/**/lod_state/**",
@@ -85,10 +102,15 @@ STAGE_REGISTRY: Dict[str, StageDefinition] = {
             "results/cache/*/transport_*/**/lod_sigma*/**",
             "results/cache/*/d*um/**",
             "results/cache/*/transport_*/**/d*um/**",
+            # Seed results of the SER/SNR-versus-distance sweep.
+            "results/cache/*/lod_vs_distance*/**",
+            "results/cache/*/transport_*/**/lod_vs_distance*/**",
         ),
         extra_patterns=(
             "results/data/lod_vs_distance_*.meta.json",
             "results/data/lod_vs_distance_*.lock",
+            "results/data/ser_snr_vs_distance_*.csv.meta.json",
+            "results/data/shared_nm_anchor_dist_*.json",
         ),
     ),
     "3": StageDefinition(
@@ -100,7 +122,11 @@ STAGE_REGISTRY: Dict[str, StageDefinition] = {
             "results/cache/*/device_fom*/**",
             "results/cache/*/transport_*/**/device_fom*/**",
         ),
-        extra_patterns=("results/figures/fig_device_fom.png",),
+        extra_patterns=(
+            "results/figures/fig_device_fom.png",
+            "results/data/device_fom_*.csv.meta.json",
+            "results/data/shared_nm_anchor_device_*.json",
+        ),
     ),
     "4": StageDefinition(
         id="4",
@@ -109,6 +135,9 @@ STAGE_REGISTRY: Dict[str, StageDefinition] = {
         csv_patterns=(
             "results/data/guard_frontier_*.csv",
             "results/data/guard_tradeoff_*.csv",
+            "results/data/isi_tradeoff_*.csv",
+            # Hybrid ISI-distance grid: canonical table and its CTRL branches.
+            "results/data/isi_grid_hybrid*.csv",
         ),
         cache_patterns=(
             "results/cache/*/guard_frontier*/**",
@@ -121,6 +150,14 @@ STAGE_REGISTRY: Dict[str, StageDefinition] = {
         extra_patterns=(
             "results/figures/fig_guard_frontier.png",
             "results/figures/fig_isi_tradeoff.png",
+            "results/data/guard_frontier_*.csv.meta.json",
+            "results/data/guard_tradeoff_*.csv.meta.json",
+            "results/data/isi_tradeoff_*.csv.meta.json",
+            # Hybrid grid sidecars and resume records (<branch>.resume.json; older
+            # versions kept the resume record at <branch>.csv.meta.json), and the
+            # backups written when a resume record did not match.
+            "results/data/isi_grid_hybrid*.json",
+            "results/data/isi_grid_hybrid*.bak_*",
         ),
     ),
     "8": StageDefinition(
@@ -133,10 +170,15 @@ STAGE_REGISTRY: Dict[str, StageDefinition] = {
             "results/data/sensitivity_binding*.csv",
             "results/data/sensitivity_device*.csv",
             "results/data/sensitivity_corr*.csv",
+            "results/data/sensitivity_ctrl_regime*.csv",
         ),
-        cache_patterns=(),
+        cache_patterns=(
+            "results/cache/stage8_anchor_*.json",
+        ),
         extra_patterns=(
             "results/figures/fig_sensitivity_*.png",
+            # Point rows not yet merged into the tables.
+            "results/data/.tmp_sensitivity/sensitivity_*",
         ),
     ),
     "9": StageDefinition(
@@ -149,11 +191,18 @@ STAGE_REGISTRY: Dict[str, StageDefinition] = {
             "results/data/stage09_parts/**",
             "results/data/stage10_parts",
             "results/data/stage10_parts/**",
+            "results/data/snr_panels_summary*.csv",
         ),
-        cache_patterns=(),
+        cache_patterns=(
+            "results/cache/stage09_anchor_*.json",
+            "results/cache/*/snr_vs_ts*/**",
+            "results/cache/*/transport_*/**/snr_vs_ts*/**",
+        ),
         extra_patterns=(
             "results/figures/fig_snr_vs_ts*.png",
             "results/figures/fig_snr_panels*.png",
+            "results/data/snr_vs_ts_*.csv.meta.json",
+            "results/data/snr_panels_summary*.csv.meta.json",
         ),
     ),
     "10": StageDefinition(
@@ -268,7 +317,8 @@ class MaintenanceContext:
             self._log_handle.flush()
 
     def record(self, message: str) -> None:
-        if not self.log_path:
+        # A dry run writes nothing, not even the maintenance log.
+        if not self.log_path or self.dry_run:
             return
         self._ensure_log()
         assert self._log_handle is not None
@@ -375,9 +425,20 @@ def _print_tree(base: Path, out: TreePrinter, max_depth: int = 2) -> None:
     _walk(base, 0)
 
 
+def threshold_cache_files(project_root: Path, modes: Optional[Sequence[str]] = None) -> List[Path]:
+    """Return the detector-threshold files under ``project_root``, optionally for some modes."""
+    paths: List[Path] = []
+    for folder in THRESHOLD_CACHE_DIRS:
+        paths.extend(sorted((project_root / folder).glob("thresholds_*.json")))
+    tokens = {str(token).strip().lower() for token in modes or () if str(token).strip()}
+    tokens.discard("all")
+    if tokens:
+        paths = [path for path in paths if any(token in path.name.lower() for token in tokens)]
+    return paths
+
+
 def _list_thresholds(project_root: Path, out: TreePrinter) -> None:
-    cache_root = project_root / "results" / "cache"
-    paths = sorted(cache_root.glob("thresholds_*.json"))
+    paths = threshold_cache_files(project_root)
     _print("Threshold cache files:", out)
     if not paths:
         _print("  <none>", out)
@@ -731,15 +792,10 @@ def resolve_stage_reset_targets(project_root: Path, stage_tokens: Sequence[str])
 
 def clear_threshold_cache(project_root: Path, ctx: MaintenanceContext, modes: Optional[Sequence[str]] = None, verbose: bool = True) -> int:
     """Remove detector-threshold caches for selected modulation modes."""
-    cache_root = project_root / "results" / "cache"
-    matches = [path for path in cache_root.glob("thresholds_*.json")]
-    if modes:
-        tokens = {token.lower() for token in modes if token and token.lower() != "all"}
-        if tokens:
-            matches = [path for path in matches if any(token in path.name.lower() for token in tokens)]
+    matches = threshold_cache_files(project_root, modes)
     removed = sum(1 for path in matches if ctx.delete_path(path, verbose=verbose))
     if verbose:
-        print(f"Cleared {removed} threshold cache file(s).")
+        print(f"{_cleared(ctx)} {removed} threshold cache file(s).")
     return removed
 
 
@@ -790,7 +846,7 @@ def clear_lod_state(project_root: Path, specs: Sequence[str], ctx: MaintenanceCo
         for path in _expand_patterns(project_root, patterns):
             removed += ctx.delete_path(path, verbose=verbose)
         if verbose:
-            print(f"Cleared LoD state for all modes (removed {removed} item(s)).")
+            print(f"{_cleared(ctx)} LoD state for all modes ({_removed(ctx)} {removed} item(s)).")
         return removed
 
     targets: List[Tuple[Optional[str], Optional[int], Optional[str]]] = []
@@ -850,7 +906,7 @@ def clear_lod_state(project_root: Path, specs: Sequence[str], ctx: MaintenanceCo
                 elif d_tag and child.name == d_tag:
                     removed += ctx.delete_path(child, verbose=verbose)
     if verbose:
-        print(f"Cleared {removed} LoD cache artefact(s).")
+        print(f"{_cleared(ctx)} {removed} LoD cache artefact(s).")
     return removed
 
 
@@ -865,7 +921,7 @@ def clear_seed_cache(project_root: Path, sweeps: Sequence[str], ctx: Maintenance
         for mode_dir in _iter_mode_dirs(project_root, modes):
             removed += ctx.delete_path(mode_dir, verbose=verbose)
         if verbose:
-            print(f"Cleared all per-mode seed caches (removed {removed} directories/files).")
+            print(f"{_cleared(ctx)} all per-mode seed caches ({_removed(ctx)} {removed} directories/files).")
         return removed
 
     for mode_dir in _iter_mode_dirs(project_root, modes):
@@ -875,11 +931,28 @@ def clear_seed_cache(project_root: Path, sweeps: Sequence[str], ctx: Maintenance
                 if target.is_dir():
                     removed += ctx.delete_path(target, verbose=verbose)
     if verbose:
-        print(f"Cleared seed cache entries matching sweeps {', '.join(sweeps)} (removed {removed}).")
+        print(f"{_cleared(ctx)} seed cache entries matching sweeps {', '.join(sweeps)} ({_removed(ctx)} {removed}).")
     return removed
 
 
-def _remove_csv_rows(csv_path: Path, column_candidates: Sequence[str], values: Sequence[float], verbose: bool = True) -> int:
+def _cleared(ctx: "MaintenanceContext") -> str:
+    """First words of a summary line: nothing is cleared under a dry run."""
+    return "Would clear" if ctx.dry_run else "Cleared"
+
+
+def _removed(ctx: "MaintenanceContext") -> str:
+    return "would remove" if ctx.dry_run else "removed"
+
+
+def _remove_csv_rows(
+    csv_path: Path,
+    column_candidates: Sequence[str],
+    values: Sequence[float],
+    verbose: bool = True,
+    *,
+    ctx: Optional[MaintenanceContext] = None,
+) -> int:
+    """Remove the rows whose value is in ``values``; under a dry run only count them."""
     if not csv_path.exists():
         return 0
     try:
@@ -911,6 +984,15 @@ def _remove_csv_rows(csv_path: Path, column_candidates: Sequence[str], values: S
         filtered.append(row)
     if len(filtered) == len(rows):
         return 0
+    if ctx is not None and ctx.dry_run:
+        display = csv_path
+        try:
+            display = csv_path.relative_to(ctx.project_root)
+        except ValueError:
+            pass
+        if verbose:
+            print(f"  [dry-run] would remove {len(rows) - len(filtered)} row(s) from {display}")
+        return len(rows) - len(filtered)
     with csv_path.open("w", encoding="utf-8", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=fieldnames)
         writer.writeheader()
@@ -947,11 +1029,11 @@ def clear_distance(project_root: Path, distances: Sequence[float], ctx: Maintena
     for csv_path in sorted(data_root.glob("lod_vs_distance_*.csv")):
         if not _matches_modes(csv_path, modes):
             continue
-        removed += _remove_csv_rows(csv_path, ("distance_um",), int_distances, verbose=verbose)
+        removed += _remove_csv_rows(csv_path, ("distance_um",), int_distances, verbose=verbose, ctx=ctx)
     requested = {str(mode).strip().lower() for mode in modes or () if str(mode).strip()}
     if not requested or "all" in requested or "hybrid" in requested:
         hds_csv = data_root / "hybrid_hds_grid.csv"
-        removed += _remove_csv_rows(hds_csv, ("distance_um",), int_distances, verbose=verbose)
+        removed += _remove_csv_rows(hds_csv, ("distance_um",), int_distances, verbose=verbose, ctx=ctx)
     if verbose:
         print(f"Processed LoD cleanup for distances {', '.join(str(d) for d in int_distances)}.")
     return removed
@@ -981,6 +1063,7 @@ def clear_nm(project_root: Path, nm_values: Sequence[float], ctx: MaintenanceCon
             ("pipeline_Nm_per_symbol", "pipeline.Nm_per_symbol", "Nm_per_symbol", "Nm"),
             ints,
             verbose=verbose,
+            ctx=ctx,
         )
     if verbose:
         print(f"Processed SER cleanup for Nm values {', '.join(str(v) for v in ints)}.")
@@ -1008,6 +1091,8 @@ def reset_stage(project_root: Path, stage_tokens: Sequence[str], ctx: Maintenanc
         stage = STAGE_REGISTRY[stage_id]
         if verbose:
             print(f"Resetting stage {stage.id} - {stage.name}")
+            if not target_map.get(stage_id):
+                print("  nothing to remove")
         for path in target_map.get(stage_id, []):
             removed += ctx.delete_path(path, verbose=verbose)
     return removed
@@ -1021,7 +1106,7 @@ def nuke_results(project_root: Path, ctx: MaintenanceContext, verbose: bool = Tr
             print("results/ directory does not exist - nothing to remove.")
         ctx.record("results/ directory missing; nothing to remove")
         return
-    if ctx.log_path is not None:
+    if ctx.log_path is not None and not ctx.dry_run:
         try:
             log_inside_results = ctx.log_path.resolve(strict=False).relative_to(results_root.resolve())
             _ = log_inside_results
@@ -1034,6 +1119,11 @@ def nuke_results(project_root: Path, ctx: MaintenanceContext, verbose: bool = Tr
             ctx.log_path = None
     for child in list(results_root.iterdir()):
         ctx.delete_path(child, verbose=verbose)
+    if ctx.dry_run:
+        if verbose:
+            print("Dry run: nothing was removed from results/.")
+        ctx.record("dry-run -> clear entire results/ tree")
+        return
     results_root.mkdir(parents=True, exist_ok=True)
     if verbose:
         print("Cleared entire results/ tree.")
@@ -1076,6 +1166,8 @@ def execute_maintenance_flags(args, project_root: Path, out: TreePrinter = print
 
     ctx = MaintenanceContext(project_root=project_root, dry_run=dry_run, log_path=log_path)
     if dry_run:
+        if log_path is not None:
+            print(f"[dry-run] maintenance log not written: {log_path}")
         ctx.record("maintenance dry-run session started")
     else:
         ctx.record("maintenance session started")
@@ -1083,7 +1175,7 @@ def execute_maintenance_flags(args, project_root: Path, out: TreePrinter = print
     performed = False
 
     if getattr(args, "nuke_results", False):
-        if _confirm_action("This will delete the entire results/ directory. Continue?", auto_confirm):
+        if dry_run or _confirm_action("This will delete the entire results/ directory. Continue?", auto_confirm):
             nuke_results(project_root, ctx, verbose=True)
             performed = True
         else:
@@ -1128,7 +1220,8 @@ def execute_maintenance_flags(args, project_root: Path, out: TreePrinter = print
 
     stage_tokens = getattr(args, "reset_stage", None)
     if stage_tokens:
-        if _confirm_action("Resetting stage(s) will delete matching results/cache. Continue?", auto_confirm):
+        # A dry run removes nothing, so it lists the targets without asking.
+        if dry_run or _confirm_action("Resetting stage(s) will delete matching results/cache. Continue?", auto_confirm):
             reset_stage(project_root, stage_tokens, ctx, verbose=True)
             performed = True
         else:

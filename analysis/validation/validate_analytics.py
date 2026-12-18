@@ -8,6 +8,13 @@ resolution rather than at mathematical zero.
 """
 from __future__ import annotations
 
+if not __package__:  # Run by path: this checkout goes first on the import path.
+    import sys
+    from pathlib import Path
+    _CHECKOUT_ROOT = str(next(p for p in Path(__file__).resolve().parents if (p / "analysis" / "__init__.py").is_file()))
+    if sys.path[:1] != [_CHECKOUT_ROOT]:
+        sys.path.insert(0, _CHECKOUT_ROOT)
+
 from pathlib import Path
 import argparse
 import numpy as np
@@ -21,8 +28,6 @@ from matplotlib.axes import Axes
 import sys
 
 project_root = Path(__file__).resolve().parents[2]
-if str(project_root) not in sys.path:
-    sys.path.append(str(project_root))
 
 from analysis.common.ieee_plot_style import apply_ieee_style
 

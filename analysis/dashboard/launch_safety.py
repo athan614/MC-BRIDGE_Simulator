@@ -26,6 +26,7 @@ from analysis.dashboard.process import LaunchSpec
 from analysis.services import selection
 from src.constants import BOLTZMANN, get_nt_params, q_eff_tortuosity_policy, resolve_transport_physics
 from src.mc_channel.timing import active_transmitter_channels, worst_active_channel_tail_s
+from src.mc_channel.transport import resolve_transport_boundary
 from src.mc_receiver.config_utils import resolve_oect_dc_current
 from src.mc_receiver.noise import NOISE_COMPONENTS, validate_correlation_matrix
 
@@ -1524,7 +1525,17 @@ def _instantaneous_peak_concentration_m(
     prefactor_denominator = alpha * ((4.0 * math.pi * d_eff * t_peak) ** 1.5)
     if prefactor_denominator <= 0.0:
         return float("inf")
-    return float(nm) * math.exp(exponent) / prefactor_denominator / (AVOGADRO * 1000.0)
+    # A reflecting plane through the gate doubles the concentration at the gate
+    # (image source). An unresolvable boundary keeps the upper bound.
+    transport_cfg = config.get("transport")
+    try:
+        boundary = resolve_transport_boundary(
+            {"transport": dict(transport_cfg) if isinstance(transport_cfg, Mapping) else transport_cfg}
+        )
+    except ValueError:
+        boundary = "reflecting_plane"
+    image_multiplicity = 2.0 if boundary == "reflecting_plane" else 1.0
+    return image_multiplicity * float(nm) * math.exp(exponent) / prefactor_denominator / (AVOGADRO * 1000.0)
 
 
 def _binding_rate_value(nt_cfg: Mapping[str, Any], binding_cfg: Mapping[str, Any], key: str) -> float | None:

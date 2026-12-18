@@ -320,3 +320,60 @@ def test_calibration_sequence_failures_return_none(monkeypatch: pytest.MonkeyPat
         mode="MoSK",
         tx_symbols=[0],
     ) is None
+
+
+def test_calibration_sequence_failure_is_reported_to_the_caller(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(core, "run_sequence", lambda _cfg: (_ for _ in ()).throw(RuntimeError("boom")))
+    failures: list[BaseException] = []
+
+    assert core.run_calibration_symbols(_config(mode="MoSK"), 0, mode="MoSK", failures=failures) is None
+    assert [str(exc) for exc in failures] == ["boom"]
+
+
+def _threshold_config(mode: str) -> dict[str, Any]:
+    config = _config(mode=mode)
+    config["pipeline"].update({"distance_um": 45.0, "enable_isi": False})
+    config["neurotransmitters"] = {
+        "DA": {"k_on_M_s": 1e5, "k_off_s": 0.015, "q_eff_e": -0.35, "D_m2_s": 4.9e-10, "lambda": 1.6},
+        "SERO": {"k_on_M_s": 1e5, "k_off_s": 0.003, "q_eff_e": 0.35, "D_m2_s": 5.3e-10, "lambda": 1.6},
+    }
+    config.update({"_cal_min_seeds": 1, "_cal_max_seeds": 2, "_cal_min_samples_per_class": 1})
+    return config
+
+
+@pytest.mark.parametrize("mode", ["MoSK", "CSK", "Hybrid"])
+def test_threshold_calibration_raises_when_every_run_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, mode: str
+) -> None:
+    monkeypatch.setattr(core, "run_sequence", lambda _cfg: (_ for _ in ()).throw(RuntimeError("engine boom")))
+    monkeypatch.setattr(core, "_thresholds_filename", lambda _cfg, _seeds=None: tmp_path / "thresholds.json")
+
+    with pytest.raises(RuntimeError, match="no finite samples") as excinfo:
+        core.calibrate_thresholds(_threshold_config(mode), [0, 1], recalibrate=True, save_to_file=False)
+
+    assert "engine boom" in str(excinfo.value)
+    assert isinstance(excinfo.value.__cause__, RuntimeError)
+
+
+@pytest.mark.parametrize(
+    ("mode", "empty_symbol", "label"),
+    [
+        ("MoSK", 1, "molecule class SERO"),
+        ("CSK", 2, "CSK level 2"),
+        ("Hybrid", 3, "Hybrid amplitude class SERO high"),
+    ],
+)
+def test_threshold_calibration_names_a_class_without_samples(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, mode: str, empty_symbol: int, label: str
+) -> None:
+    def fake_run_calibration_symbols(cfg, symbol, mode, **_kwargs):
+        if mode == cfg_mode and int(symbol) == empty_symbol:
+            return {"q_values": []}
+        return {"q_values": [float(symbol), float(symbol) + 0.5]}
+
+    cfg_mode = mode
+    monkeypatch.setattr(core, "run_calibration_symbols", fake_run_calibration_symbols)
+    monkeypatch.setattr(core, "_thresholds_filename", lambda _cfg, _seeds=None: tmp_path / "thresholds.json")
+
+    with pytest.raises(RuntimeError, match=label):
+        core.calibrate_thresholds(_threshold_config(mode), [0], recalibrate=True, save_to_file=False)

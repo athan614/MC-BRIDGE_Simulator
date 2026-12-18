@@ -7,6 +7,13 @@ call this module rather than bypassing these startup checks.
 
 from __future__ import annotations
 
+if not __package__:  # Run by path: this checkout goes first on the import path.
+    import sys
+    from pathlib import Path
+    _CHECKOUT_ROOT = str(next(p for p in Path(__file__).resolve().parents if (p / "analysis" / "__init__.py").is_file()))
+    if sys.path[:1] != [_CHECKOUT_ROOT]:
+        sys.path.insert(0, _CHECKOUT_ROOT)
+
 import importlib
 import importlib.util
 import ipaddress
@@ -16,6 +23,7 @@ import subprocess
 import sys
 import warnings
 
+from analysis.common.child_process import child_env
 from mc_bridge import __version__
 
 
@@ -49,7 +57,7 @@ def _maybe_reexec_local_venv(root: Path) -> int | None:
     if same_interpreter:
         return None
 
-    env = os.environ.copy()
+    env = child_env(os.environ.copy(), root=root)
     env.setdefault("PYTHONUTF8", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env["MCVD_DASHBOARD_REEXEC"] = "1"

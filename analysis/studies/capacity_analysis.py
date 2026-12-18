@@ -15,6 +15,13 @@ results/figures/fig_capacity_all.png
 """
 from __future__ import annotations
 
+if not __package__:  # Run by path: this checkout goes first on the import path.
+    import sys
+    from pathlib import Path
+    _CHECKOUT_ROOT = str(next(p for p in Path(__file__).resolve().parents if (p / "analysis" / "__init__.py").is_file()))
+    if sys.path[:1] != [_CHECKOUT_ROOT]:
+        sys.path.insert(0, _CHECKOUT_ROOT)
+
 import argparse
 import copy
 import json
@@ -38,8 +45,6 @@ from analysis.common.config_runtime import load_processed_config
 from analysis.common.ui_progress import ProgressManager
 
 project_root = Path(__file__).resolve().parents[2]
-if str(project_root) not in sys.path:
-    sys.path.append(str(project_root))
 
 from analysis.common.ieee_plot_style import apply_ieee_style
 from analysis.run_final_analysis import (
@@ -763,6 +768,14 @@ def _write_capacity_table(df: pd.DataFrame, modes: Sequence[str]) -> None:
     print(f"[saved] {table_path}")
 
 
+def _input_note(path: Path, status: str, no_row_text: str) -> str:
+    """Say what one Stage 10 input table contributed to the operating-point search."""
+    if status == "missing":
+        return f"{path.name} not found"
+    if status == "unreadable":
+        return f"{path.name} could not be read"
+    return f"{path.name} has {no_row_text}"
+
 
 def main() -> None:
     args = _parse_args()
@@ -818,18 +831,24 @@ def main() -> None:
         ser_csv = data_dir / f"ser_vs_nm_{mode.lower()}.csv"
         ctrl_states = _ctrl_states_for_mode(mode, args.ablation, default_ctrl)
         df_ser = pd.DataFrame()
+        ser_status = "missing"
         if ser_csv.exists():
             try:
                 df_ser = pd.read_csv(ser_csv)
+                ser_status = "present"
             except Exception:
                 df_ser = pd.DataFrame()
+                ser_status = "unreadable"
         lod_csv = data_dir / f"lod_vs_distance_{mode.lower()}.csv"
         df_lod = pd.DataFrame()
+        lod_status = "missing"
         if lod_csv.exists():
             try:
                 df_lod = pd.read_csv(lod_csv)
+                lod_status = "present"
             except Exception:
                 df_lod = pd.DataFrame()
+                lod_status = "unreadable"
 
         state_jobs: List[Tuple[bool, List[Tuple[float, float, Optional[bool]]]]] = []
         for desired_ctrl in ctrl_states:
@@ -852,7 +871,13 @@ def main() -> None:
             combos = _augment_with_lod(df_lod, desired_ctrl, combos, target_ser=float(args.target_ser))
 
             if not combos:
-                print(f"[skip] {mode}: no validated SER<=target operating point for {'CTRL on' if desired_ctrl else 'CTRL off'} capacity.")
+                ctrl_label = "CTRL on" if desired_ctrl else "CTRL off"
+                print(
+                    f"[skip] {mode}: no validated SER<=target operating point for {ctrl_label} capacity "
+                    f"(target SER {float(args.target_ser):g}): "
+                    f"{_input_note(ser_csv, ser_status, f'no usable row with ser <= {float(args.target_ser):g} for {ctrl_label}')}; "
+                    f"{_input_note(lod_csv, lod_status, f'no usable row with lod_found true and ser_at_lod <= {float(args.target_ser):g} for {ctrl_label}')}."
+                )
                 continue
             state_jobs.append((desired_ctrl, combos[:10]))
 
@@ -985,6 +1010,30 @@ def main() -> None:
         else:
             df_out["capacity_status"] = df_out["capacity_status"].fillna("ok")
     df_out = _filter_rows_for_ablation(df_out, selected_modes, args.ablation, default_ctrl)
+    if df_out.empty:
+        # No operating point qualified: write no table and no figure. An earlier
+        # table of the same mode selection is removed, as a run with rows would
+        # have replaced it, so that it cannot be read as the result of this run.
+        if out_csv.exists():
+            out_csv.unlink()
+            print(f"[removed] {out_csv} (earlier table; this run produced no rows)")
+        earlier = [
+            path
+            for path in (
+                project_root / "results" / "data" / "capacity_bounds_table.tex",
+                project_root / "results" / "figures" / "fig_capacity_all.png",
+                *(project_root / "results" / "figures" / f"fig_capacity_{mode.lower()}.png" for mode in selected_modes),
+            )
+            if path.exists()
+        ]
+        for path in earlier:
+            print(f"[note] {path} is left from an earlier run; it is not a result of this run.")
+        pm.stop()
+        print(
+            f"[done] Information-retention proxy analysis complete: no operating point qualified for "
+            f"{', '.join(selected_modes)} (target SER {float(args.target_ser):g}); no capacity table or figure written."
+        )
+        return
     out_csv.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_csv.with_suffix(out_csv.suffix + ".tmp")
     df_out.to_csv(tmp, index=False)

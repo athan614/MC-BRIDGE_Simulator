@@ -124,7 +124,7 @@ def test_csk_quick_measured_rho_does_not_replace_configured_fallback(monkeypatch
         }
 
     monkeypatch.setattr(core, "run_calibration_symbols", fake_run_calibration_symbols)
-    monkeypatch.setattr(core, "_thresholds_filename", lambda _cfg: tmp_path / "thresholds.json")
+    monkeypatch.setattr(core, "_thresholds_filename", lambda _cfg, _seeds=None: tmp_path / "thresholds.json")
 
     cfg = {
         "_correlation_mode": "measured",

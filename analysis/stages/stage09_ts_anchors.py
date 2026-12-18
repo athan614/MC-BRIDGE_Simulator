@@ -20,6 +20,7 @@ import pandas as pd
 
 from analysis.run_final_analysis import calculate_dynamic_symbol_period, find_lod_for_ser
 from analysis.services import stage_results
+from analysis.services.calibration import CALIBRATION_SEED_SCHEME
 from analysis.stages.shared import project_root
 from src.mc_channel.transport import TRANSPORT_MODEL_VERSION
 from src.mc_receiver.noise import ELECTRICAL_NOISE_MODEL_VERSION
@@ -43,6 +44,8 @@ def _anchor_config_fingerprint(cfg: Dict[str, Any]) -> str:
         "transport_model_version": TRANSPORT_MODEL_VERSION,
         "electrical_noise_model_version": ELECTRICAL_NOISE_MODEL_VERSION,
         "rng_stream_schema_version": RNG_STREAM_SCHEMA_VERSION,
+        # The LoD search behind an anchor calibrates on seeds disjoint from its evaluation seeds.
+        "calibration_seed_scheme": CALIBRATION_SEED_SCHEME,
     }
     blob = json.dumps(payload, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()

@@ -15,6 +15,8 @@ import sys
 from pathlib import Path
 from typing import List, Sequence
 
+from analysis.common.child_process import child_env
+
 project_root = Path(__file__).resolve().parents[2]
 analysis_dir = project_root / "analysis"
 
@@ -122,7 +124,7 @@ def _ensure_study(argv: Sequence[str], study: str) -> List[str]:
 
 def _run_script(script_name: str, argv: Sequence[str]) -> int:
     cmd = [sys.executable, "-u", str(analysis_dir / script_name), *argv]
-    return subprocess.call(cmd, cwd=project_root)
+    return subprocess.call(cmd, cwd=project_root, env=child_env())
 
 
 def stage_raw_cli_enabled(stage_id: int) -> bool:

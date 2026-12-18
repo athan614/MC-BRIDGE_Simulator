@@ -7,6 +7,13 @@ CSV is durable, so a resumed run cannot plot a partially written sweep.
 
 from __future__ import annotations
 
+if not __package__:  # Run by path: this checkout goes first on the import path.
+    import sys
+    from pathlib import Path
+    _CHECKOUT_ROOT = str(next(p for p in Path(__file__).resolve().parents if (p / "analysis" / "__init__.py").is_file()))
+    if sys.path[:1] != [_CHECKOUT_ROOT]:
+        sys.path.insert(0, _CHECKOUT_ROOT)
+
 import argparse
 import math
 import sys
@@ -371,7 +378,47 @@ def _build_ts_jobs(
     return ts_jobs, group_specs
 
 
+def _job_option(cmd: Sequence[str], option: str) -> Optional[str]:
+    if option in cmd:
+        index = list(cmd).index(option)
+        if index + 1 < len(cmd):
+            return str(cmd[index + 1])
+    return None
+
+
+def _job_stored_anchor(cmd: Sequence[str]) -> bool:
+    """True when the job's part table records an anchor that the calibration stored."""
+    output_dir = _job_option(cmd, "--output-dir")
+    mode = _job_option(cmd, "--mode")
+    if output_dir is None or mode is None:
+        return False
+    part_csv = Path(output_dir) / f"snr_vs_ts_{mode.lower()}{_job_option(cmd, '--suffix') or ''}.csv"
+    try:
+        sources = stage_results.read_current_transport_csv(part_csv)["anchor_nm_source"]
+    except Exception:
+        return False
+    return not sources.empty and set(sources.astype(str)) <= {"calibrated", "cache"}
+
+
 def _run_ts_jobs(context: PipelineStageContext, jobs: List[List[str]]) -> None:
+    multipliers = _stage09_ts_multipliers(context.args)
+    if _stage09_suite_settings(context.args).get("anchor_nm_policy") == "calibrate" and len(multipliers) > 1:
+        # Every child of a branch runs the same anchor LoD search with the same cache files.
+        # The first multiplier of each branch runs the search alone; the others then load the
+        # stored anchor. When no anchor was stored, they run one at a time.
+        leaders = [cmd for cmd in jobs if _job_option(cmd, "--ts-grid") == multipliers[0]]
+        followers = [cmd for cmd in jobs if _job_option(cmd, "--ts-grid") != multipliers[0]]
+        _run_ts_job_batch(context, leaders)
+        if all(_job_stored_anchor(cmd) for cmd in leaders):
+            _run_ts_job_batch(context, followers)
+        else:
+            for cmd in followers:
+                context.run_command("snr_ts", cmd)
+        return
+    _run_ts_job_batch(context, jobs)
+
+
+def _run_ts_job_batch(context: PipelineStageContext, jobs: List[List[str]]) -> None:
     ts_parallel = int(getattr(context.args, "ts_parallel", 1) or 1)
     if ts_parallel <= 1 and context.args.isi_ablation == "both" and context.args.isi_parallel:
         ts_parallel = 2
@@ -445,6 +492,11 @@ def _merge_stage09_outputs(
             _archive_stage09_csv(csv_path, stage09_parts_dir)
 
         if not frames:
+            print(
+                f"WARNING: Stage 9: no {mode} row for this branch; "
+                f"snr_vs_ts_{mode.lower()}{base_suffix}.csv not written.",
+                flush=True,
+            )
             continue
 
         merged = pd.concat(frames, ignore_index=True)
@@ -521,7 +573,8 @@ def _run_panel_command(
     ts_suffix: str,
     panel_summary_paths: List[Path],
 ) -> None:
-    panel_cmd = [sys.executable, "-u", "analysis/plots/plot_snr_panels.py"]
+    # The step runs only when its tables may have changed, so existing figures are rebuilt.
+    panel_cmd = [sys.executable, "-u", "analysis/plots/plot_snr_panels.py", "--force"]
     summary_output: Optional[Path] = None
     if context.mode_list:
         if set(context.mode_list) == {"MoSK", "CSK", "Hybrid"} and len(context.mode_list) == 3:

@@ -360,6 +360,7 @@ def generate_sequence_noise_charges(
     sample_rate_hz: float,
     correlations: Mapping[str, ArrayLike] | None = None,
     rng: np.random.Generator | int | None = None,
+    window_start_s: float | None = None,
 ) -> SequenceNoiseCharges:
     """Generate and integrate continuous electrical noise for a sequence.
 
@@ -368,6 +369,10 @@ def generate_sequence_noise_charges(
     component is allocated. This preserves cross-symbol low-frequency memory
     while keeping peak memory substantially below that of a retained
     ``ContinuousNoiseRecord``.
+
+    ``window_start_s`` moves the charge window to ``[start, start + W]`` after
+    the start of each symbol. ``None`` keeps the tail window. The random draws
+    do not depend on the window placement.
     """
 
     if isinstance(n_symbols, bool):
@@ -419,13 +424,23 @@ def generate_sequence_noise_charges(
             rng=generator,
         )
         del component_psd
-        charges = extract_tail_window_charges(
-            trace,
-            sample_rate_hz=sample_rate,
-            symbol_duration_s=symbol_duration,
-            decision_window_s=decision_window,
-            n_symbols=resolved_symbols,
-        )
+        if window_start_s is None:
+            charges = extract_tail_window_charges(
+                trace,
+                sample_rate_hz=sample_rate,
+                symbol_duration_s=symbol_duration,
+                decision_window_s=decision_window,
+                n_symbols=resolved_symbols,
+            )
+        else:
+            charges = extract_offset_window_charges(
+                trace,
+                sample_rate_hz=sample_rate,
+                symbol_duration_s=symbol_duration,
+                decision_window_s=decision_window,
+                window_start_s=window_start_s,
+                n_symbols=resolved_symbols,
+            )
         component_charges[component] = charges
         total_charges += charges
         del trace
@@ -497,6 +512,79 @@ def extract_tail_window_charges(
     symbol_view = current.reshape(3, resolved_symbols, samples_per_symbol)
     tail = symbol_view[:, :, -samples_per_window:]
     return np.asarray(np.sum(tail, axis=2).T / sample_rate, dtype=float)
+
+
+def extract_offset_window_charges(
+    current_A: ArrayLike,
+    *,
+    sample_rate_hz: float,
+    symbol_duration_s: float,
+    decision_window_s: float,
+    window_start_s: float,
+    n_symbols: int | None = None,
+) -> NDArray[np.float64]:
+    """Integrate ``[start, start + W]`` of each symbol with rectangular weights.
+
+    ``window_start_s`` is measured from the start of each symbol. Both the
+    start and the window must fall on the electrical sample grid, and the
+    window must end within the symbol. ``window_start_s = Ts - W`` selects the
+    same samples as :func:`extract_tail_window_charges`. Shapes and units
+    match that function.
+    """
+
+    current = np.asarray(current_A, dtype=float)
+    if current.ndim != 2 or current.shape[0] != 3:
+        raise ValueError("current_A must have shape (3, n_samples).")
+    if not np.all(np.isfinite(current)):
+        raise ValueError("current_A must contain only finite values.")
+
+    sample_rate = _finite_positive(sample_rate_hz, "sample_rate_hz")
+    symbol_duration = _finite_positive(symbol_duration_s, "symbol_duration_s")
+    decision_window = _finite_positive(decision_window_s, "decision_window_s")
+    window_start = float(window_start_s)
+    if not np.isfinite(window_start) or window_start < 0.0:
+        raise ValueError("window_start_s must be finite and nonnegative.")
+
+    samples_per_symbol_float = symbol_duration * sample_rate
+    samples_per_window_float = decision_window * sample_rate
+    start_sample_float = window_start * sample_rate
+    samples_per_symbol = int(round(samples_per_symbol_float))
+    samples_per_window = int(round(samples_per_window_float))
+    start_sample = int(round(start_sample_float))
+    if not np.isclose(
+        samples_per_symbol_float, samples_per_symbol, rtol=0.0, atol=1e-9
+    ):
+        raise ValueError("symbol_duration_s must contain an integer number of samples.")
+    if not np.isclose(
+        samples_per_window_float, samples_per_window, rtol=0.0, atol=1e-9
+    ):
+        raise ValueError("decision_window_s must contain an integer number of samples.")
+    if not np.isclose(start_sample_float, start_sample, rtol=0.0, atol=1e-9):
+        raise ValueError("window_start_s must contain an integer number of samples.")
+    if samples_per_window < 1:
+        raise ValueError("decision_window_s must contain at least one sample.")
+    if start_sample + samples_per_window > samples_per_symbol:
+        raise ValueError(
+            "window_start_s + decision_window_s must not exceed symbol_duration_s."
+        )
+
+    if n_symbols is None:
+        if current.shape[1] % samples_per_symbol:
+            raise ValueError("current_A does not contain a whole number of symbols.")
+        resolved_symbols = current.shape[1] // samples_per_symbol
+    else:
+        resolved_symbols = int(n_symbols)
+        if resolved_symbols <= 0 or resolved_symbols != n_symbols:
+            raise ValueError("n_symbols must be a positive integer.")
+        expected_samples = resolved_symbols * samples_per_symbol
+        if current.shape[1] != expected_samples:
+            raise ValueError(
+                "current_A length does not match n_symbols and symbol_duration_s."
+            )
+
+    symbol_view = current.reshape(3, resolved_symbols, samples_per_symbol)
+    window = symbol_view[:, :, start_sample:start_sample + samples_per_window]
+    return np.asarray(np.sum(window, axis=2).T / sample_rate, dtype=float)
 
 
 def analytical_charge_covariances(
@@ -652,6 +740,7 @@ __all__ = [
     "SequenceNoiseCharges",
     "analytical_charge_covariance",
     "analytical_charge_covariances",
+    "extract_offset_window_charges",
     "extract_tail_window_charges",
     "generate_continuous_noise",
     "generate_sequence_noise_charges",

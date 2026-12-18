@@ -7,14 +7,22 @@ bracket changes, resume decisions, probes, and final validation when enabled.
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 from copy import deepcopy
 from statistics import NormalDist
-from typing import Any, Dict, List, Optional, Tuple, Union, cast
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union, cast
 
 import numpy as np
 
+from analysis.common.config_validation import reject_engine_warmup_symbols
+from analysis.services.calibration import (
+    CALIBRATION_SEED_SCHEME,
+    calibration_seeds_for_evaluation,
+    reporting_calibration_failure,
+)
+from analysis.services.sweeps import clear_seed_failure, last_seed_failure
 from analysis.services.lod_qualification import (
     AdaptiveLodCandidate,
     HeldoutLodQualification,
@@ -25,6 +33,17 @@ from analysis.services.lod_qualification import (
     resolve_lod_qualification_settings,
     select_adaptive_lod_candidate,
 )
+
+
+logger = logging.getLogger(__name__)
+
+
+def _warn(message: str) -> None:
+    """Log a warning and make sure it reaches the console."""
+    logger.warning(message)
+    if logger.hasHandlers():
+        # Without handlers the logging module itself writes the warning to stderr.
+        print(f"WARNING: {message}")
 
 
 RHO_NUMERIC_FIELDS: Tuple[str, ...] = (
@@ -72,6 +91,61 @@ def _result_sequence_length(result: Dict[str, Any], default_len: int) -> int:
     except Exception:
         seq_val = int(default_len)
     return max(0, seq_val)
+
+
+DEFAULT_LOD_NM_MAX = 1000000
+
+
+def resolve_lod_nm_max(cfg: Dict[str, Any], cli_value: Any = None) -> int:
+    """Return the LoD search ceiling: the command-line value when given, else
+    ``pipeline.lod_nm_max`` of the configuration (or the older top-level
+    ``lod_max_nm``), else 1,000,000."""
+    if cli_value is not None:
+        return int(cli_value)
+    pipeline_cfg = cfg.get('pipeline', {}) if isinstance(cfg.get('pipeline', {}), dict) else {}
+    for value in (pipeline_cfg.get('lod_nm_max'), cfg.get('lod_max_nm')):
+        if value is not None:
+            return int(value)
+    return DEFAULT_LOD_NM_MAX
+
+
+def _every_seed_failed(
+    phase: str,
+    dist_um: Any,
+    nm: Any,
+    n_seeds: int,
+    last_error: Optional[BaseException] = None,
+    last_error_text: str = "",
+) -> RuntimeError:
+    """Build the error for an LoD point at which no seed returned a result.
+
+    Such a point must not count as a failed SER test: that would move the search
+    bracket upward and could report a larger LoD without an error.
+    """
+    message = (
+        f"LoD {phase} at distance {dist_um} um: every seed failed at Nm={nm} "
+        f"({n_seeds} seed(s) run, none returned a result)"
+    )
+    if last_error is not None:
+        message += f"; last seed error: {type(last_error).__name__}: {last_error}"
+    elif last_error_text:
+        message += f"; last seed error: {last_error_text}"
+    else:
+        message += "; the error of each seed is printed above"
+    return RuntimeError(message)
+
+
+def lod_search_hash_config(cfg: Dict[str, Any], seeds: Sequence[int]) -> Dict[str, Any]:
+    """Return the configuration whose hash identifies an LoD search on ``seeds``.
+
+    When the final-validation calibration cannot use the IDs 0..9 because an
+    evaluation seed uses one of them, the calibration seed scheme becomes part of
+    the identity, so that resume states and seed caches fitted on overlapping IDs
+    are not reused.
+    """
+    if calibration_seeds_for_evaluation(seeds, 10) != list(range(10)):
+        return dict(cfg, _lod_calibration_seed_scheme=CALIBRATION_SEED_SCHEME)
+    return cfg
 
 
 def _emit_progress(progress_cb: Optional[Any], amount: int = 1) -> None:
@@ -335,7 +409,11 @@ def find_lod_for_ser(
     dist_um = cfg_base['pipeline'].get('distance_um', 0)
     mode_name = cfg_base['pipeline']['modulation']
     use_ctrl = bool(cfg_base['pipeline'].get('use_control_channel', True))
-    cfg_hash = _lod_config_hash(cfg_base, target_ser, seeds)
+    # Thresholds are fitted on seed IDs that share none with the evaluation seeds:
+    # 0..5 (search) and 0..9 (final validation) when the evaluation seeds avoid them.
+    search_cal_seeds = calibration_seeds_for_evaluation(seeds, 6)
+    validation_cal_seeds = calibration_seeds_for_evaluation(seeds, 10)
+    cfg_hash = _lod_config_hash(lod_search_hash_config(cfg_base, seeds), target_ser, seeds)
     metrics["config_hash"] = cfg_hash
     
     # Progress counts completed seed simulations rather than bisection iterations.
@@ -529,7 +607,8 @@ def find_lod_for_ser(
         cfg_tmp.setdefault('pipeline', {}).pop('_frozen_noise', None)
         cfg_tmp.pop('_prefer_distance_freeze', None)
         t0 = time.perf_counter()
-        th = calibrate_thresholds_cached(cfg_tmp, list(range(6)))  # faster with fewer seeds
+        with reporting_calibration_failure("LoD search", cfg_tmp):
+            th = calibrate_thresholds_cached(cfg_tmp, list(search_cal_seeds))  # faster with fewer seeds
         metrics["calibration_s"] += time.perf_counter() - t0
         th_cache[nm] = th
         return th
@@ -624,6 +703,8 @@ def find_lod_for_ser(
                 if hoeff_high < target_ser or hoeff_low > target_ser:
                     break
 
+        if not results_eval and seeds and not CANCEL.is_set():
+            raise _every_seed_failed(phase, dist_um, int(nm_value), len(seeds))
         if n_eval <= 0:
             ser_eval = 1.0
         else:
@@ -851,6 +932,8 @@ def find_lod_for_ser(
             ser = k_err / n_seen
             print(f"      [{dist_um}μm|{ctrl_str}] Nm={nm_mid}: SER≈{ser:.4f} (checkpoint)")
         else:
+            if seeds and not CANCEL.is_set():
+                raise _every_seed_failed("search", dist_um, nm_mid, len(seeds))
             # An unevaluated point cannot establish a passing upper bound.
             nm_min = nm_mid + 1
             continue
@@ -1233,8 +1316,9 @@ def find_lod_for_ser(
         cfg_final['pipeline']['time_window_s'] = max(cfg_final['pipeline'].get('time_window_s', 0.0), min_win)
         cfg_final['detection']['decision_window_s'] = min_win
         
-        cal_seeds = list(range(10))
-        thresholds = calibrate_thresholds(cfg_final, cal_seeds, recalibrate=False, save_to_file=True, verbose=False)
+        cal_seeds = list(validation_cal_seeds)
+        with reporting_calibration_failure("LoD final validation", cfg_final):
+            thresholds = calibrate_thresholds(cfg_final, cal_seeds, recalibrate=False, save_to_file=True, verbose=False)
         _apply_thresholds_into_cfg(cfg_final, thresholds)
 
         # Bound validation work while preserving the configured minimum evidence.
@@ -1244,14 +1328,17 @@ def find_lod_for_ser(
             print(f"    [{dist_um}μm|{ctrl_str}] Validation capped at {max_validation_seeds}/{len(seeds)} seeds")
 
         results2: List[Dict[str, Any]] = []
+        last_validation_error: Optional[BaseException] = None
         validation_start = time.perf_counter()
         for i, sd in enumerate(validation_seeds):
             cfg_run2 = deepcopy(cfg_final)
             cfg_run2['pipeline']['random_seed'] = sd
             cfg_run2['disable_progress'] = True
+            reject_engine_warmup_symbols(cfg_run2)
             try:
                 r2 = run_sequence(cfg_run2)
-            except Exception:
+            except Exception as exc:
+                last_validation_error = exc
                 r2 = None
             if r2 is not None:
                 results2.append(r2)
@@ -1274,6 +1361,10 @@ def find_lod_for_ser(
 
         validation_time = time.perf_counter() - validation_start
 
+        if not results2 and validation_seeds and not CANCEL.is_set():
+            raise _every_seed_failed(
+                "final validation", dist_um, int(nm_min), len(validation_seeds), last_validation_error
+            )
         if results2:
             validation_seq_len = int(cfg_final['pipeline']['sequence_length'])
             total_symbols = sum(_result_sequence_length(r, validation_seq_len) for r in results2)
@@ -1457,7 +1548,8 @@ def validate_lod_point_with_full_seeds(
         print(f"    📏 LoD validation using shorter sequences: {lod_validate_seq_len} symbols/seed")
 
     # Apply thresholds at this exact operating point
-    th = calibrate_thresholds_cached(cfg, list(range(10)))
+    with reporting_calibration_failure("LoD full-seed validation", cfg):
+        th = calibrate_thresholds_cached(cfg, calibration_seeds_for_evaluation(full_seeds, 10))
     _apply_thresholds_into_cfg(cfg, th)
     corr_mode = _get_correlation_mode(cfg)
     mode_name = str(cfg["pipeline"].get("modulation", "unknown"))
@@ -1508,6 +1600,7 @@ def validate_lod_point_with_full_seeds(
     cfg_base['_last_lod_validation_errors'] = 0
     cfg_base['_last_lod_validation_symbols'] = 0
     cfg_base['_last_lod_validation_seeds'] = 0
+    clear_seed_failure()
 
     for i, seed in enumerate(full_seeds):
         res = _cached_seed_result(
@@ -1584,6 +1677,14 @@ def validate_lod_point_with_full_seeds(
         cfg_base['_last_lod_validation_errors'] = 0
         cfg_base['_last_lod_validation_symbols'] = 0
         cfg_base['_last_lod_validation_seeds'] = 0
+        if full_seeds:
+            raise _every_seed_failed(
+                "full-seed validation",
+                distance_um,
+                int(round(float(lod_nm))),
+                len(full_seeds),
+                last_error_text=last_seed_failure(),
+            )
         # Conservative fallback
         Ts_mean = float(np.mean(Ts_list)) if Ts_list else Ts
         ser_fallback = 1.0
@@ -1679,7 +1780,8 @@ def _qualify_fixed_lod_candidate(
             pipeline.pop("_frozen_noise", None)
             cfg_nm.pop("_prefer_distance_freeze", None)
 
-        thresholds = backend.calibrate_thresholds_cached(cfg_nm, list(calibration_seeds))
+        with reporting_calibration_failure("held-out LoD qualification", cfg_nm):
+            thresholds = backend.calibrate_thresholds_cached(cfg_nm, list(calibration_seeds))
         backend._apply_thresholds_into_cfg(cfg_nm, thresholds)
         cache_tag = backend._compose_correlation_cache_tag(
             f"d{int(dist_um)}um__{phase}",
@@ -1925,6 +2027,7 @@ def process_distance_for_lod(
             'lod_found': False,
             'best_seen_ser': float('nan'),
             'lod_nm_ceiling': int(lod_ceiling),
+            'lod_nm_search': float('nan'),
             'lod_trace': [],
         }
         row.update(rho_audit_defaults())
@@ -1991,8 +2094,8 @@ def process_distance_for_lod(
     else:
         cfg.pop('_analytic_lod_bracket', None)
     
-    # Materialize the CLI ceiling under the canonical pipeline key.
-    cfg['pipeline']['lod_nm_max'] = int(getattr(args, "lod_max_nm", 1000000))
+    # Materialize the resolved ceiling under the canonical pipeline key.
+    cfg['pipeline']['lod_nm_max'] = resolve_lod_nm_max(cfg, getattr(args, "lod_max_nm", None))
     
     search_metrics: Dict[str, Any] = {
         "calibration_s": 0.0,
@@ -2005,6 +2108,40 @@ def process_distance_for_lod(
     }
     search_wall = 0.0
     search_start = time.perf_counter()
+    search_done = False
+    # The value the search returns, before any validation; recorded in the row as lod_nm_search.
+    lod_nm_search = float('nan')
+    # Later steps without any seed result leave their fields empty and name the step in skipped_reason.
+    step_reasons: List[str] = []
+    step_errors: List[str] = []
+
+    def _step_without_result(step: str, fields: str, exc: Optional[BaseException] = None) -> None:
+        if exc is not None:
+            detail = f"{type(exc).__name__}: {exc}"
+        else:
+            detail = last_seed_failure() or "no seed returned a result"
+        step_reasons.append(f"lod_{step}_no_result")
+        step_errors.append(f"{step}: {detail}")
+        if step == "full_seed_validation":
+            # Without the validation no LoD is reported; the search value stays visible.
+            consequence = (
+                f"no LoD is reported for this distance (lod_nm and {fields} are left empty); "
+                f"the value found by the search, Nm={lod_nm}, is recorded in lod_nm_search"
+            )
+        else:
+            consequence = f"the validated LoD, Nm={lod_nm}, is kept and {fields} are left empty"
+        _warn(
+            f"LoD at distance {dist_um} um: the {step.replace('_', ' ')} step has no result ({detail}); "
+            f"{consequence}"
+        )
+
+    def _data_rate_without_result(exc: Optional[BaseException]) -> None:
+        # The data rate of the row comes from the validation that follows; nothing is recorded here.
+        detail = f"{type(exc).__name__}: {exc}" if exc is not None else (last_seed_failure() or "no seed returned a result")
+        _warn(
+            f"LoD at distance {dist_um} um: the data-rate step at Nm={lod_nm} has no result ({detail}); "
+            "the LoD of the search is kept"
+        )
 
     def _run_cached_phase_seed(
         cfg_phase: Dict[str, Any],
@@ -2065,7 +2202,12 @@ def process_distance_for_lod(
         )
         if isinstance(search_metrics, dict) and search_metrics.get("skip_reason"):
             skipped_reason = search_metrics.get("skip_reason")
+        try:
+            lod_nm_search = float(lod_nm)
+        except (TypeError, ValueError):
+            lod_nm_search = float('nan')
         search_wall = time.perf_counter() - search_start
+        search_done = True
         raw_trace = cfg.pop('_lod_eval_trace', [])
         if isinstance(raw_trace, list):
             lod_trace = [dict(entry) for entry in raw_trace if isinstance(entry, dict)]
@@ -2084,13 +2226,15 @@ def process_distance_for_lod(
             cfg['detection']['decision_window_s'] = min_win
 
             # Rate estimates use the same calibrated detector contract as the search.
-            cal_seeds = list(range(10))
-            th = calibrate_thresholds_cached(cfg, cal_seeds)
+            cal_seeds = calibration_seeds_for_evaluation(seeds, 10)
+            with reporting_calibration_failure("LoD data rate", cfg):
+                th = calibrate_thresholds_cached(cfg, cal_seeds)
             _apply_thresholds_into_cfg(cfg, th)
             
             per_seed_rates = []
             per_seed_ser = []
             per_seed_Ts = []
+            clear_seed_failure()
 
             # Bits per symbol by mode
             if cfg['pipeline']['modulation'] == 'MoSK':
@@ -2153,34 +2297,40 @@ def process_distance_for_lod(
                 theoretical_max = float(bits_per_symbol / Ts)
                 data_rate_ci_high = min(theoretical_max, float(mean_rate + ci_half))
             else:
-                # Fallback (deterministic)
-                Ts = float(cfg['pipeline']['symbol_period_s'])
-                data_rate_bps = (bits_per_symbol / Ts) * (1.0 - ser_at_lod)
-                data_rate_ci_low = data_rate_bps
-                data_rate_ci_high = data_rate_bps
+                data_rate_bps = float('nan')
+                data_rate_ci_low = float('nan')
+                data_rate_ci_high = float('nan')
+                _data_rate_without_result(None)
         else:
             data_rate_bps = float('nan')
             data_rate_ci_low = float('nan')
             data_rate_ci_high = float('nan')
     
     except Exception as e:
-        search_wall = time.perf_counter() - search_start
-        print(f"Error processing distance {dist_um}: {e}")
-        lod_nm = float('nan')
-        ser_at_lod = float('nan')
-        data_rate_bps = float('nan')
-        data_rate_ci_low = float('nan')
-        data_rate_ci_high = float('nan')
-        skipped_reason = 'lod_search_failed'
-        search_metrics = {
-            "calibration_s": 0.0,
-            "simulation_s": 0.0,
-            "downstep_s": 0.0,
-            "overhead_s": 0.0,
-            "total_s": 0.0,
-            "seeds_simulated": 0,
-            "iterations": 0,
-        }
+        if search_done:
+            # Only the data-rate step failed (for example its calibration).
+            data_rate_bps = float('nan')
+            data_rate_ci_low = float('nan')
+            data_rate_ci_high = float('nan')
+            _data_rate_without_result(e)
+        else:
+            search_wall = time.perf_counter() - search_start
+            print(f"Error processing distance {dist_um}: {e}")
+            lod_nm = float('nan')
+            ser_at_lod = float('nan')
+            data_rate_bps = float('nan')
+            data_rate_ci_low = float('nan')
+            data_rate_ci_high = float('nan')
+            skipped_reason = 'lod_search_failed'
+            search_metrics = {
+                "calibration_s": 0.0,
+                "simulation_s": 0.0,
+                "downstep_s": 0.0,
+                "overhead_s": 0.0,
+                "total_s": 0.0,
+                "seeds_simulated": 0,
+                "iterations": 0,
+            }
     finally:
         cfg.pop('_warm_lod_guess', None)
         cfg.pop('_warm_bracket_min', None)
@@ -2267,24 +2417,38 @@ def process_distance_for_lod(
     # Legacy runs retain the existing full-seed validation and bounded upward
     # correction for backward compatibility.
     full_seeds = getattr(args, "full_seeds", seeds)  # default to reduced set if absent
+    validation_without_result = False
     if not qualification_enabled and not np.isnan(lod_nm) and lod_nm > 0:
         # Materialize distance so validation recomputes channel timing independently.
         cfg_base_with_distance = deepcopy(cfg_base)
         cfg_base_with_distance['pipeline']['distance_um'] = dist_um
-        ser_at_lod, data_rate_bps, data_rate_ci_low, data_rate_ci_high = \
-            _validate_lod_point_with_full_seeds_local(
-                backend,
-                cfg_base_with_distance,
-                int(lod_nm),
-                full_seeds,
-                distance_freeze_payload,
-                target_ser=target_ser,
-                progress_cb=progress_cb,
-            )
+        clear_seed_failure()
+        try:
+            ser_at_lod, data_rate_bps, data_rate_ci_low, data_rate_ci_high = \
+                _validate_lod_point_with_full_seeds_local(
+                    backend,
+                    cfg_base_with_distance,
+                    int(lod_nm),
+                    full_seeds,
+                    distance_freeze_payload,
+                    target_ser=target_ser,
+                    progress_cb=progress_cb,
+                )
+        except Exception as exc:
+            # Nothing was measured: the validated SER and the data rate stay empty, and no LoD
+            # is reported, because a LoD is a value that the full-seed validation confirmed.
+            # The value of the search remains in lod_nm_search.
+            validation_without_result = True
+            ser_at_lod = float('nan')
+            data_rate_bps = float('nan')
+            data_rate_ci_low = float('nan')
+            data_rate_ci_high = float('nan')
+            _step_without_result("full_seed_validation", "the validated SER and the data rate", exc)
+            lod_nm = float('nan')
         actual_progress += int(cfg_base_with_distance.get('_last_lod_validation_seeds', 0))
         
         # Full-seed rejection triggers bounded upward correction within the ceiling.
-        if not math.isfinite(float(ser_at_lod)) or ser_at_lod > target_ser:
+        if not validation_without_result and (not math.isfinite(float(ser_at_lod)) or ser_at_lod > target_ser):
             nm_try = int(max(lod_nm, 1))
             lod_ceiling = int(cfg_base_with_distance.get('pipeline', {}).get(
                 'lod_nm_max',
@@ -2299,15 +2463,25 @@ def process_distance_for_lod(
                         break
                     next_nm = int(lod_ceiling)
                 nm_try = int(next_nm)
-                ser2, rate2, lo2, hi2 = _validate_lod_point_with_full_seeds_local(
-                    backend,
-                    cfg_base_with_distance,
-                    nm_try,
-                    full_seeds,
-                    distance_freeze_payload,
-                    target_ser=target_ser,
-                    progress_cb=progress_cb,
-                )
+                clear_seed_failure()
+                try:
+                    ser2, rate2, lo2, hi2 = _validate_lod_point_with_full_seeds_local(
+                        backend,
+                        cfg_base_with_distance,
+                        nm_try,
+                        full_seeds,
+                        distance_freeze_payload,
+                        target_ser=target_ser,
+                        progress_cb=progress_cb,
+                    )
+                except Exception as exc:
+                    # No measurement at the larger Nm; the measured rejection stands.
+                    step_errors.append(f"validation_adjust at Nm={nm_try}: {type(exc).__name__}: {exc}")
+                    _warn(
+                        f"LoD at distance {dist_um} um: the upward correction at Nm={nm_try} has no result "
+                        f"({type(exc).__name__}: {exc}); the correction stops"
+                    )
+                    break
                 actual_progress += int(cfg_base_with_distance.get('_last_lod_validation_seeds', 0))
                 if math.isfinite(float(ser2)) and ser2 <= target_ser:
                     lod_nm, ser_at_lod = nm_try, ser2
@@ -2393,8 +2567,17 @@ def process_distance_for_lod(
         cfg_lod['pipeline']['Nm_per_symbol'] = int(round(float(lod_nm)))
 
         # Noise decomposition uses calibration at the accepted operating point.
-        th_lod = calibrate_thresholds_cached(cfg_lod, list(range(4)))
-        _apply_thresholds_into_cfg(cfg_lod, th_lod)
+        clear_seed_failure()
+        noise_seeds = list(seeds[:5])  # Limited seeds for efficiency
+        noise_results = 0
+        th_lod: Dict[str, Union[float, List[float], str]] = {}
+        try:
+            with reporting_calibration_failure("LoD noise decomposition", cfg_lod):
+                th_lod = calibrate_thresholds_cached(cfg_lod, calibration_seeds_for_evaluation(seeds[:5], 4))
+            _apply_thresholds_into_cfg(cfg_lod, th_lod)
+        except Exception as exc:
+            noise_seeds = []
+            _step_without_result("noise_decomposition", "the noise fields", exc)
         
         def _as_float(val: Any) -> float:
             try:
@@ -2422,7 +2605,7 @@ def process_distance_for_lod(
         rho_numeric_values: Dict[str, List[float]] = {key: [] for key in RHO_NUMERIC_FIELDS}
         rho_string_values: Dict[str, List[str]] = {key: [] for key in RHO_STRING_FIELDS}
         rho_bool_values: Dict[str, List[bool]] = {key: [] for key in RHO_BOOL_FIELDS}
-        for seed in seeds[:5]:  # Limited seeds for efficiency
+        for seed in noise_seeds:
             result = _run_cached_phase_seed(
                 cfg_lod,
                 "lod_sigma",
@@ -2436,6 +2619,7 @@ def process_distance_for_lod(
             if result is None:
                 continue
             actual_progress += 1
+            noise_results += 1
             result_dict = cast(Dict[str, Any], result)
 
             sigma_meas = _as_float(result_dict.get('noise_sigma_I_diff_measured'))
@@ -2512,6 +2696,8 @@ def process_distance_for_lod(
             _emit_progress(progress_cb)
         
         sigma_time = time.perf_counter() - sigma_start
+        if noise_seeds and noise_results == 0:
+            _step_without_result("noise_decomposition", "the noise fields")
 
         cfg_lod['pipeline'].pop('_collect_noise_components', None)
 
@@ -2628,8 +2814,10 @@ def process_distance_for_lod(
     except Exception:
         pass
     
-    if math.isnan(lod_nm) or lod_nm <= 0:
+    if (math.isnan(lod_nm) or lod_nm <= 0) and not validation_without_result:
         skipped_reason = skipped_reason or 'not_bracketed'
+    if step_reasons:
+        skipped_reason = ";".join(([str(skipped_reason)] if skipped_reason else []) + step_reasons)
 
     isi_overlap_ratio_final = estimate_isi_overlap_ratio(cfg)
 
@@ -2683,6 +2871,7 @@ def process_distance_for_lod(
         **qualification_audit,
         'actual_progress': int(actual_progress),
         'skipped_reason': skipped_reason,
+        'error': "; ".join(step_errors),
         'lod_trace': lod_trace,
         'lod_time_search_wall_s': float(search_wall),
         'lod_time_calibration_s': float(search_metrics.get('calibration_s', 0.0)),
@@ -2696,6 +2885,7 @@ def process_distance_for_lod(
         'lod_seeds_simulated': int(search_metrics.get('seeds_simulated', 0)),
         'lod_found': bool(lod_found),
         'best_seen_ser': float(ser_at_lod),
-        'lod_nm_ceiling': int(cfg['pipeline'].get('lod_nm_max', cfg.get('lod_max_nm', 1000000)))
+        'lod_nm_ceiling': int(cfg['pipeline'].get('lod_nm_max', cfg.get('lod_max_nm', 1000000))),
+        'lod_nm_search': float(lod_nm_search),
     }
 

@@ -13,6 +13,7 @@ import importlib
 import json
 import math
 import os
+import threading
 from collections import defaultdict, deque
 from copy import deepcopy
 from dataclasses import dataclass
@@ -21,6 +22,14 @@ from typing import Any, Dict, List, Optional, Sequence, Union, cast
 
 import numpy as np
 from concurrent.futures import TimeoutError, as_completed
+
+from analysis.common.config_validation import reject_engine_warmup_symbols
+from analysis.services.calibration import (
+    CALIBRATION_SEED_SCHEME,
+    calibration_seeds_for_evaluation,
+    reporting_calibration_failure,
+    should_apply_threshold_key,
+)
 
 
 @dataclass
@@ -39,11 +48,45 @@ class SweepPreparation:
 
 @dataclass
 class SweepValueExecution:
-    """Per-value seed execution outcome for a generic sweep."""
+    """Per-value seed execution outcome for a generic sweep.
+
+    ``failed_seeds`` counts the seeds that returned no result and ``last_error``
+    holds the error of the last of them, so that a caller can name it;
+    ``budget_refused_seeds`` counts those the engine refused for a sample budget.
+    """
 
     results: List[Dict[str, Any]]
     inline_done: int
     cancelled: bool = False
+    failed_seeds: int = 0
+    last_error: str = ""
+    budget_refused_seeds: int = 0
+
+
+# Error of the last seed that failed in this thread (worker processes run one seed at a time).
+_SEED_FAILURE = threading.local()
+
+# Key of the record that run_param_seed_combo returns for a failed seed when asked to.
+SEED_FAILURE_KEY = "__seed_failed"
+
+
+def _record_seed_failure(seed: Any, exc: BaseException) -> None:
+    _SEED_FAILURE.message = f"seed {seed}: {type(exc).__name__}: {exc}"
+
+
+def is_sample_budget_refusal(message: str) -> bool:
+    """True for the engine's refusal of a record that exceeds one of its sample budgets."""
+    return "sampling budget exceeded" in str(message).lower()
+
+
+def clear_seed_failure() -> None:
+    """Forget the error recorded for the last failed seed of this thread."""
+    _SEED_FAILURE.message = ""
+
+
+def last_seed_failure() -> str:
+    """Return the error of the last failed seed of this thread, or an empty string."""
+    return str(getattr(_SEED_FAILURE, "message", "") or "")
 
 
 def _integer_count(value: Any, name: str) -> int:
@@ -92,6 +135,55 @@ def _backend_submit_ref(backend: Any) -> Any:
     return backend
 
 
+# Entries of the threshold metadata block that apply_thresholds_into_cfg reads
+# into the run configuration; the rest of the block (time stamp, provenance) is
+# not an input of the simulation.
+_RESUME_HASH_THRESHOLD_META_KEYS = ("decision_window_used", "decision_window_s")
+
+
+def _is_nan_value(value: Any) -> bool:
+    return isinstance(value, (float, np.floating)) and math.isnan(float(value))
+
+
+def _threshold_resume_identity(thresholds: Any) -> Any:
+    """Return the threshold entries that reach the simulation, for resume hashes.
+
+    The metadata block is left out except for the decision window it carries,
+    and so are calibration diagnostics and measured correlations without a
+    value (NaN), which the engine ignores. The threshold values stay in.
+    """
+    if not isinstance(thresholds, dict):
+        return thresholds
+    identity: Dict[Any, Any] = {}
+    for key, value in thresholds.items():
+        if not should_apply_threshold_key(key):
+            continue
+        if isinstance(key, str) and key.endswith("_measured") and _is_nan_value(value):
+            continue
+        identity[key] = value
+    meta = thresholds.get("__meta__")
+    if isinstance(meta, dict):
+        for key in _RESUME_HASH_THRESHOLD_META_KEYS:
+            if key in meta:
+                identity[f"__meta__.{key}"] = meta[key]
+    return identity
+
+
+def _freeze_snapshot_resume_identity(freeze_snapshot: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Return the frozen calibration snapshot without its volatile entries, for resume hashes.
+
+    The baseline id is left out: it is a digest of the entries that stay in,
+    and leaving it out keeps resume hashes written by earlier versions, whose
+    baseline id also covered the time stamp of the thresholds.
+    """
+    if not isinstance(freeze_snapshot, dict):
+        return {}
+    identity = {key: value for key, value in freeze_snapshot.items() if key != "baseline_id"}
+    if "thresholds" in identity:
+        identity["thresholds"] = _threshold_resume_identity(identity["thresholds"])
+    return identity
+
+
 def _sweep_resume_hash(
     backend: Any,
     cfg: Dict[str, Any],
@@ -130,14 +222,14 @@ def _sweep_resume_hash(
     except Exception:
         transport_token = ""
     payload = {
-        "resume_hash_schema": "sweep_resume_v2_continuous_sequence_noise",
+        "resume_hash_schema": "sweep_resume_v3_runtime_thresholds",
         "cfg": json_safe(cfg_hash),
         "sweep_param": str(sweep_param),
         "value": float(value) if isinstance(value, (int, float)) else str(value),
         "seeds": [int(seed) for seed in seeds],
         "cache_tag": str(effective_cache_tag or ""),
-        "thresholds_override": json_safe(thresholds_override or {}),
-        "freeze_snapshot": json_safe(freeze_snapshot or {}),
+        "thresholds_override": json_safe(_threshold_resume_identity(thresholds_override or {})),
+        "freeze_snapshot": json_safe(_freeze_snapshot_resume_identity(freeze_snapshot)),
         "transport_model_version": str(getattr(backend, "TRANSPORT_MODEL_VERSION", "")),
         "electrical_noise_model_version": str(getattr(backend, "ELECTRICAL_NOISE_MODEL_VERSION", "")),
         "rng_stream_schema_version": str(getattr(backend, "RNG_STREAM_SCHEMA_VERSION", "")),
@@ -167,6 +259,7 @@ def run_single_instance(
     attach_isi_meta: bool = True,
 ) -> Optional[Dict[str, Any]]:
     """Run a single sequence; returns None on failure."""
+    reject_engine_warmup_symbols(config)
     try:
         cfg_run = deepcopy(config)
         cfg_run["pipeline"]["random_seed"] = int(seed)
@@ -279,11 +372,13 @@ def run_single_instance(
 
         gc.collect()
         return result
-    except MemoryError:
+    except MemoryError as exc:
         print(f"❌ Memory error with seed {seed}")
+        _record_seed_failure(seed, exc)
         return None
     except Exception as exc:
         print(f"❌ Simulation failed with seed {seed}: {exc}")
+        _record_seed_failure(seed, exc)
         return None
 
 
@@ -414,8 +509,52 @@ def run_param_seed_combo(
     recalibrate: bool = False,
     freeze_snapshot: Optional[Dict[str, Any]] = None,
     resume_hash: Optional[str] = None,
+    report_failure: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    """Worker for a single parameter/seed combination within a generic sweep."""
+    """Worker for a single parameter/seed combination within a generic sweep.
+
+    A failed seed returns None, or with ``report_failure`` a record that carries
+    ``SEED_FAILURE_KEY`` and the error, so that the caller can report it.
+    """
+    clear_seed_failure()
+    result = _run_param_seed_combo(
+        backend,
+        cfg_base,
+        param_name,
+        param_value,
+        seed,
+        debug_calibration=debug_calibration,
+        thresholds_override=thresholds_override,
+        sweep_name=sweep_name,
+        cache_tag=cache_tag,
+        recalibrate=recalibrate,
+        freeze_snapshot=freeze_snapshot,
+        resume_hash=resume_hash,
+    )
+    if result is None and report_failure:
+        return {
+            SEED_FAILURE_KEY: True,
+            "__seed": int(seed),
+            "error": last_seed_failure() or f"seed {seed}: no result returned",
+        }
+    return result
+
+
+def _run_param_seed_combo(
+    backend: Any,
+    cfg_base: Dict[str, Any],
+    param_name: str,
+    param_value: Union[float, int],
+    seed: int,
+    *,
+    debug_calibration: bool,
+    thresholds_override: Optional[Dict[str, Union[float, List[float], str]]],
+    sweep_name: str,
+    cache_tag: Optional[str],
+    recalibrate: bool,
+    freeze_snapshot: Optional[Dict[str, Any]],
+    resume_hash: Optional[str],
+) -> Optional[Dict[str, Any]]:
     try:
         backend = _resolve_backend_ref(backend)
         cfg_run = deepcopy(cfg_base)
@@ -503,7 +642,8 @@ def run_param_seed_combo(
             "oect.C_tot_F",
         ]:
             cal_seeds = list(range(10))
-            thresholds = backend.calibrate_thresholds_cached(cfg_run, cal_seeds, recalibrate)
+            with reporting_calibration_failure(f"sweep {sweep_name} seed {seed}", cfg_run):
+                thresholds = backend.calibrate_thresholds_cached(cfg_run, cal_seeds, recalibrate)
             backend._apply_thresholds_into_cfg(cfg_run, thresholds)
             if debug_calibration and cfg_run["pipeline"]["modulation"] == "CSK":
                 target_ch = cfg_run["pipeline"].get("csk_target_channel", "DA").lower()
@@ -539,6 +679,7 @@ def run_param_seed_combo(
         return result
     except Exception as exc:
         print(f"Error in param_seed_combo: {exc}")
+        _record_seed_failure(seed, exc)
         return None
 
 
@@ -567,6 +708,9 @@ def prepare_sweep_execution(
     effective_cache_tag = backend._compose_correlation_cache_tag(cache_tag, corr_mode)
 
     thresholds_map: Dict[Union[float, int], Dict[str, Union[float, List[float], str]]] = {}
+    # Calibration keeps the IDs 0..9 unless an evaluation seed uses one of them;
+    # then it fits on derived IDs that no evaluation seed uses.
+    default_cal_seeds = calibration_seeds_for_evaluation(seeds, 10)
     cal_seeds: List[int] = []
     if cfg["pipeline"]["modulation"] in ["MoSK", "CSK", "Hybrid"] and sweep_param in [
         "pipeline.Nm_per_symbol",
@@ -575,13 +719,13 @@ def prepare_sweep_execution(
         "oect.gm_S",
         "oect.C_tot_F",
     ]:
-        cal_seeds = list(range(10))
+        cal_seeds = list(default_cal_seeds)
 
     freeze_enabled = bool(cfg.get("analysis", {}).get("freeze_calibration", False))
     freeze_snapshot: Optional[Dict[str, Any]] = None
     if freeze_enabled and values_to_run:
         baseline_value = backend._get_param_value(cfg, sweep_param)
-        snapshot_seeds = cal_seeds if cal_seeds else list(range(10))
+        snapshot_seeds = cal_seeds if cal_seeds else list(default_cal_seeds)
         freeze_snapshot = backend._build_freeze_snapshot(cfg, sweep_param, baseline_value, snapshot_seeds, recalibrate)
         if freeze_snapshot:
             for value in values_to_run:
@@ -597,10 +741,14 @@ def prepare_sweep_execution(
             backend._apply_sweep_param(cfg_v, sweep_param, value)
             thresholds_map[value] = backend.calibrate_thresholds_cached(cfg_v, cal_seeds, recalibrate)
 
+    # Results fitted on overlapping seed IDs by earlier versions are not reused.
+    cfg_for_hash = cfg
+    if default_cal_seeds != list(range(10)):
+        cfg_for_hash = dict(cfg, _sweep_calibration_seed_scheme=CALIBRATION_SEED_SCHEME)
     resume_hashes = {
         backend._value_key(value): _sweep_resume_hash(
             backend,
-            cfg,
+            cfg_for_hash,
             sweep_param,
             value,
             seeds,
@@ -727,6 +875,9 @@ def execute_value_seed_jobs(
         seeds_to_run = list(seeds)
 
     results: List[Dict[str, Any]] = list(cached_results)
+    failed_seeds = 0
+    last_error = ""
+    budget_refused_seeds = 0
     target_ci = float(cfg.get("_stage13_target_ci", 0.0))
     min_ci_seeds = int(cfg.get("_stage13_min_ci_seeds", 6))
     seq_len = int(cfg["pipeline"]["sequence_length"])
@@ -811,6 +962,7 @@ def execute_value_seed_jobs(
                 recalibrate=recalibrate,
                 freeze_snapshot=freeze_snapshot,
                 resume_hash=resume_hash,
+                report_failure=True,
             )
             pending.add(future)
             fut_seed[future] = seed
@@ -836,6 +988,14 @@ def execute_value_seed_jobs(
                             pass
                 except Exception as exc:
                     print(f"        ??  Result extraction failed for {sweep_param}={value}: {exc}")
+                    result = None
+                    failed_seeds += 1
+                    last_error = f"seed {sid}: {type(exc).__name__}: {exc}"
+                if isinstance(result, dict) and result.get(SEED_FAILURE_KEY):
+                    failed_seeds += 1
+                    last_error = str(result.get("error", "")) or f"seed {sid}: no result returned"
+                    if is_sample_budget_refusal(last_error):
+                        budget_refused_seeds += 1
                     result = None
                 if result is not None:
                     results.append(result)
@@ -879,6 +1039,7 @@ def execute_value_seed_jobs(
                             recalibrate=recalibrate,
                             freeze_snapshot=freeze_snapshot,
                             resume_hash=resume_hash,
+                            report_failure=True,
                         )
                         pending.add(retry_future)
                         fut_seed[retry_future] = seed_r
@@ -946,7 +1107,14 @@ def execute_value_seed_jobs(
     if backend.CANCEL.is_set():
         backend.global_pool.cancel_pending()
         _cancel_pending_futures(pending, reason="Cancellation")
-        return SweepValueExecution(results=results, inline_done=inline_done, cancelled=True)
+        return SweepValueExecution(
+            results=results,
+            inline_done=inline_done,
+            cancelled=True,
+            failed_seeds=failed_seeds,
+            last_error=last_error,
+            budget_refused_seeds=budget_refused_seeds,
+        )
 
     if any("__seed" in record for record in results):
         by_seed: Dict[int, Dict[str, Any]] = {}
@@ -955,4 +1123,11 @@ def execute_value_seed_jobs(
             by_seed[sid] = record
         results = list(by_seed.values())
 
-    return SweepValueExecution(results=results, inline_done=inline_done, cancelled=False)
+    return SweepValueExecution(
+        results=results,
+        inline_done=inline_done,
+        cancelled=False,
+        failed_seeds=failed_seeds,
+        last_error=last_error,
+        budget_refused_seeds=budget_refused_seeds,
+    )

@@ -8,6 +8,13 @@ plots never combine different operating points implicitly.
 
 from __future__ import annotations
 
+if not __package__:  # Run by path: this checkout goes first on the import path.
+    import sys
+    from pathlib import Path
+    _CHECKOUT_ROOT = str(next(p for p in Path(__file__).resolve().parents if (p / "analysis" / "__init__.py").is_file()))
+    if sys.path[:1] != [_CHECKOUT_ROOT]:
+        sys.path.insert(0, _CHECKOUT_ROOT)
+
 import multiprocessing as mp
 import queue as pyqueue
 import threading
@@ -26,7 +33,7 @@ from analysis.services.lod_qualification import (
     lod_qualification_audit_defaults,
     resolve_lod_qualification_settings,
 )
-from analysis.services.lod_search import rho_audit_defaults
+from analysis.services.lod_search import lod_search_hash_config, rho_audit_defaults
 from analysis.stages.base import core_stage
 from analysis.stages.runtime import AnalysisStageContext, close_progress
 
@@ -91,6 +98,7 @@ def _lod_result_columns() -> List[str]:
             "lod_nm_ceiling",
             "error",
             "timeout_cancelled",
+            "lod_nm_search",
         ]
     )
     return columns
@@ -240,9 +248,21 @@ def _expected_lod_resume_hash(
         qualification = resolve_lod_qualification_settings(cfg_hash, args=args)
         if qualification.enabled:
             cfg_hash["_lod_qualification_resume_settings"] = qualification.to_fingerprint()
-        return str(backend._lod_config_hash(cfg_hash, float(target_ser), [int(seed) for seed in seeds]))
+        search_seeds = [int(seed) for seed in seeds]
+        return str(backend._lod_config_hash(lod_search_hash_config(cfg_hash, search_seeds), float(target_ser), search_seeds))
     except Exception:
         return None
+
+
+def _lod_row_lacks_a_later_step(row: Any) -> bool:
+    """True for a LoD row in which a later step had no result (full-seed validation: no LoD
+    is reported and lod_nm_search holds the search value; noise decomposition: the LoD is
+    kept without the noise fields); resume computes such a distance again."""
+    try:
+        reason = row.get("skipped_reason", "")
+    except Exception:
+        return False
+    return isinstance(reason, str) and "_no_result" in reason
 
 
 def _lod_state_matches_resume_hash(
@@ -440,6 +460,7 @@ def _lod_failure_result(
         "lod_nm_ceiling": int(lod_ceiling),
         "error": "",
         "timeout_cancelled": False,
+        "lod_nm_search": float("nan"),
     }
     result.update(rho_audit_defaults())
     try:
@@ -537,7 +558,7 @@ def execute(context: AnalysisStageContext, backend: Any) -> None:
                     corr_mode=context.corr_mode,
                     expected_hash=expected_hash,
                 )
-                if pd.notna(lod_nm) and float(lod_nm) > 0:
+                if pd.notna(lod_nm) and float(lod_nm) > 0 and not _lod_row_lacks_a_later_step(row):
                     ser_ok = True
                     if "ser_at_lod" in df_prev.columns:
                         ser = row.get("ser_at_lod", np.nan)
@@ -924,7 +945,13 @@ def execute(context: AnalysisStageContext, backend: Any) -> None:
         lod_results.append(res)
 
         if res and not pd.isna(res.get("lod_nm", np.nan)):
-            print(f"  [{len(lod_results)}/{len(d_run_work_with_queues)}] {dist}μm done: LoD={res['lod_nm']:.0f} molecules")
+            incomplete = f" (without: {res['skipped_reason']})" if _lod_row_lacks_a_later_step(res) else ""
+            print(f"  [{len(lod_results)}/{len(d_run_work_with_queues)}] {dist}μm done: LoD={res['lod_nm']:.0f} molecules{incomplete}")
+        elif res and _lod_row_lacks_a_later_step(res) and not pd.isna(res.get("lod_nm_search", np.nan)):
+            print(
+                f"  ⚠️  [{len(lod_results)}/{len(d_run_work_with_queues)}] {dist}μm: no validated LoD; "
+                f"the search gave {res['lod_nm_search']:.0f} molecules ({res['skipped_reason']})"
+            )
         else:
             print(f"  ⚠️  [{len(lod_results)}/{len(d_run_work_with_queues)}] {dist}μm failed")
 

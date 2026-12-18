@@ -7,8 +7,16 @@ depending on dashboard lifecycle state.
 
 from __future__ import annotations
 
+if not __package__:  # Run by path: this checkout goes first on the import path.
+    import sys
+    from pathlib import Path
+    _CHECKOUT_ROOT = str(next(p for p in Path(__file__).resolve().parents if (p / "analysis" / "__init__.py").is_file()))
+    if sys.path[:1] != [_CHECKOUT_ROOT]:
+        sys.path.insert(0, _CHECKOUT_ROOT)
+
 from typing import Any
 
+from analysis.common.config_validation import ConfigValidationError
 from analysis.common.dashboard_cleanup import apply_dashboard_launch_cleanup_from_env
 from analysis.common.run_transcript import get_active_recorder
 from analysis.common.ui_progress import record_progress_completion_summary
@@ -30,6 +38,12 @@ def main(argv=None) -> int:
     exit_code = 1
     try:
         exit_code = int(run_core_analysis(argv=argv) or 0)
+        status = _status_for_exit_code(exit_code)
+        return exit_code
+    except ConfigValidationError as exc:
+        # A refused configuration is the user's to correct, not a crash: one line, as the pipeline runner prints it.
+        print(f"[error] Invalid configuration: {exc}")
+        exit_code = 2
         status = _status_for_exit_code(exit_code)
         return exit_code
     except SystemExit as exc:

@@ -1,6 +1,6 @@
 """MC-BRIDGE analysis and orchestration package.
 
-Public v1.0 environment variables use the ``MC_BRIDGE_`` prefix.  The runtime
+Public v1 environment variables use the ``MC_BRIDGE_`` prefix.  The runtime
 currently keeps its tested ``MCVD_`` keys internally, so new names are mirrored
 to their legacy equivalents at package import time.  Existing v0.x automation
 therefore continues to work while new documentation can use MC-BRIDGE naming.

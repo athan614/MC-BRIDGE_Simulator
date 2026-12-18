@@ -14,6 +14,13 @@ from typing import Any
 
 from src.constants import normalize_q_eff_tortuosity_policy, resolve_transport_physics
 from src.mc_receiver.noise import NOISE_COMPONENTS, validate_correlation_matrix
+from src.pipeline import (
+    _DECISION_WINDOW_ANCHORS,
+    _DECISION_WINDOW_FIXED_POLICIES,
+    _DECISION_WINDOW_FRACTION_POLICIES,
+    _DECISION_WINDOW_FULL_POLICIES,
+    _DECISION_WINDOW_POLICIES,
+)
 
 
 class ConfigValidationError(ValueError):
@@ -27,16 +34,13 @@ DEFAULT_LOW_FREQUENCY_CUTOFF_HZ = 1.0e-3
 DEFAULT_MAX_ELECTRICAL_SEQUENCE_SAMPLES = 20_000_000
 MAX_BINDING_SITE_COUNT = 9_007_199_254_740_991  # 2**53 - 1; exact in deterministic float path.
 ALLOWED_BURST_SHAPES = {"rect", "rectangular", "gamma", "instant", "instantaneous", "dirac"}
-NON_FIXED_DECISION_WINDOW_POLICIES = {
-    "full_ts",
-    "full",
-    "ts",
-    "fraction_of_ts",
-    "fraction",
-    "frac",
-    "tail",
-    "tail_fraction",
-}
+# Decision-window policies and anchors are taken from the sequence engine, so
+# that validation accepts exactly the tokens the engine accepts (compared after
+# strip() and lower()). The fixed policies integrate detection.decision_window_s.
+NON_FIXED_DECISION_WINDOW_POLICIES = set(_DECISION_WINDOW_FULL_POLICIES) | set(_DECISION_WINDOW_FRACTION_POLICIES)
+DECISION_WINDOW_POLICIES = NON_FIXED_DECISION_WINDOW_POLICIES | set(_DECISION_WINDOW_FIXED_POLICIES)
+# 'end' is an alias of 'tail'; an explicit null anchor means 'start'.
+DECISION_WINDOW_ANCHORS = set(_DECISION_WINDOW_ANCHORS)
 ALLOWED_OECT_CURRENT_MODES = {
     "auto",
     "zero_current_ablation",
@@ -427,6 +431,68 @@ def _validate_grid_multiple(period_s: float, dt_s: float, name: str) -> None:
         )
 
 
+def _decision_window_anchor(detection_cfg: Mapping[str, Any]) -> str | None:
+    raw = detection_cfg.get("decision_window_anchor")
+    if raw is None:
+        return None
+    return str(raw).strip().lower()
+
+
+def _validate_offset_decision_window(
+    detection_cfg: Mapping[str, Any],
+    *,
+    symbol_period_s: float,
+    dt_s: float,
+    electrical_sample_rate_hz: float,
+    min_decision_samples: int | None,
+) -> None:
+    """Apply the engine's run-time checks of the offset window before launch."""
+
+    start_s = _nonnegative_float(detection_cfg["decision_window_start_s"], "detection.decision_window_start_s")
+    window_s = symbol_period_s
+    if detection_cfg.get("decision_window_s") is not None:
+        window_s = _positive_float(detection_cfg["decision_window_s"], "detection.decision_window_s")
+    start_ratio = start_s / dt_s
+    start_samples = int(round(start_ratio))
+    if abs(start_ratio - start_samples) > max(1e-9, 1e-12 * max(abs(start_ratio), 1.0)):
+        raise ConfigValidationError(
+            "detection.decision_window_start_s / sim.dt_s must be an integer multiple of sim.dt_s "
+            f"(got {start_ratio:.12g} samples)."
+        )
+    window_samples = int(round(window_s / dt_s))
+    symbol_samples = int(round(symbol_period_s / dt_s))
+    min_samples = min(min_decision_samples or min(16, symbol_samples), symbol_samples)
+    if min_samples > window_samples:
+        raise ConfigValidationError(
+            "detection.decision_window_anchor 'offset' uses detection.decision_window_s "
+            f"exactly, but {window_samples} requested sample(s) resolved to {min_samples}. "
+            "Lower detection.min_decision_samples or lengthen the window."
+        )
+    if start_samples + window_samples > symbol_samples:
+        raise ConfigValidationError(
+            "detection.decision_window_start_s + detection.decision_window_s must not "
+            "exceed pipeline.symbol_period_s "
+            f"(got start={start_samples * dt_s:g}s, window={window_samples * dt_s:g}s, "
+            f"symbol_period_s={symbol_samples * dt_s:g}s)."
+        )
+    for name, duration_s in (
+        ("detection.decision_window_start_s", start_samples * dt_s),
+        ("detection.decision_window_s", window_samples * dt_s),
+    ):
+        electrical_samples = duration_s * electrical_sample_rate_hz
+        if not math.isclose(
+            electrical_samples,
+            round(electrical_samples),
+            rel_tol=0.0,
+            abs_tol=max(1e-9, 1e-12 * max(abs(electrical_samples), 1.0)),
+        ):
+            raise ConfigValidationError(
+                f"{name} must contain an integer number of electrical samples at "
+                "noise.sample_rate_Hz when detection.decision_window_anchor is 'offset' "
+                f"(got {electrical_samples:.12g} samples)."
+            )
+
+
 def _validate_burst_config(
     mapping: Mapping[str, Any],
     parent: str,
@@ -499,6 +565,12 @@ def validate_physical_config(config: Mapping[str, Any], *, source: str = "config
             raise ConfigValidationError(
                 "transport.observer_model must be 'point' or 'square_area_average'."
             )
+        if transport_cfg.get("boundary") is not None:
+            boundary = str(transport_cfg["boundary"]).strip().lower()
+            if boundary not in {"free_space", "reflecting_plane"}:
+                raise ConfigValidationError(
+                    "transport.boundary must be 'free_space' or 'reflecting_plane'."
+                )
         if transport_cfg.get("gate_side_um") is not None:
             _nonnegative_float(transport_cfg["gate_side_um"], "transport.gate_side_um")
         if transport_cfg.get("observer_quadrature_order") is not None:
@@ -575,6 +647,15 @@ def validate_physical_config(config: Mapping[str, Any], *, source: str = "config
         ):
             if key in binding_cfg and binding_cfg.get(key) is not None:
                 _bounded_nonnegative_site_count(binding_cfg[key], _path(key, "binding"))
+        if cfg.get("N_apt") is not None and binding_cfg.get("N_sites") is not None:
+            n_apt = _site_count(cfg["N_apt"], "N_apt")
+            n_sites = _site_count(binding_cfg["N_sites"], "binding.N_sites")
+            if n_apt != n_sites:
+                raise ConfigValidationError(
+                    f"N_apt ({n_apt}) and binding.N_sites ({n_sites}) differ. The engine uses "
+                    "binding.N_sites for the DA and SERO channels and ignores N_apt when "
+                    "binding.N_sites is set. Set both to the same value or remove one of them."
+                )
 
     oect = cfg.get("oect")
     if oect is not None:
@@ -657,6 +738,43 @@ def validate_physical_config(config: Mapping[str, Any], *, source: str = "config
             fraction = _finite_float(detection_cfg["decision_window_fraction"], "detection.decision_window_fraction")
             if not (0.1 <= fraction <= 1.0):
                 raise ConfigValidationError("detection.decision_window_fraction must be in [0.1, 1].")
+        _optional_nonnegative(detection_cfg, "decision_window_start_s", "detection")
+        # A missing policy means fraction_of_ts; an explicit null is refused, as in the engine.
+        if "decision_window_policy" in detection_cfg:
+            raw_policy = detection_cfg.get("decision_window_policy")
+            if raw_policy is None or str(raw_policy).strip().lower() not in DECISION_WINDOW_POLICIES:
+                raise ConfigValidationError(
+                    "detection.decision_window_policy must be one of: "
+                    + ", ".join(_DECISION_WINDOW_POLICIES)
+                    + f" (got {raw_policy!r}). Omit the key to use fraction_of_ts."
+                )
+        anchor = _decision_window_anchor(detection_cfg)
+        if anchor is not None and anchor not in DECISION_WINDOW_ANCHORS:
+            raise ConfigValidationError(
+                "detection.decision_window_anchor must be one of: "
+                + ", ".join(_DECISION_WINDOW_ANCHORS)
+                + f" (got {detection_cfg.get('decision_window_anchor')!r})."
+            )
+        offset_anchor = anchor == "offset"
+        if offset_anchor:
+            if detection_cfg.get("decision_window_start_s") is None:
+                raise ConfigValidationError(
+                    "detection.decision_window_start_s is required when "
+                    "detection.decision_window_anchor is 'offset'."
+                )
+            window_policy = str(
+                detection_cfg.get("decision_window_policy", "fraction_of_ts")
+            ).strip().lower()
+            if window_policy in NON_FIXED_DECISION_WINDOW_POLICIES:
+                raise ConfigValidationError(
+                    "detection.decision_window_anchor 'offset' requires "
+                    "detection.decision_window_policy: fixed."
+                )
+        elif detection_cfg.get("decision_window_start_s") is not None:
+            raise ConfigValidationError(
+                "detection.decision_window_start_s is only used with "
+                "detection.decision_window_anchor: offset."
+            )
         if "min_decision_samples" in detection_cfg and detection_cfg.get("min_decision_samples") is not None:
             min_decision_samples = _positive_int(
                 detection_cfg["min_decision_samples"],
@@ -680,6 +798,14 @@ def validate_physical_config(config: Mapping[str, Any], *, source: str = "config
         _optional_positive_int(pipe, "Nm_per_symbol", "pipeline")
         if "sequence_length" in pipe:
             _positive_int(pipe["sequence_length"], "pipeline.sequence_length")
+        if pipe.get("warmup_symbols") is not None:
+            warmup_symbols = _nonnegative_int(pipe["warmup_symbols"], "pipeline.warmup_symbols")
+            if "sequence_length" in pipe and warmup_symbols >= _positive_int(
+                pipe["sequence_length"], "pipeline.sequence_length"
+            ):
+                raise ConfigValidationError(
+                    "pipeline.warmup_symbols must be smaller than pipeline.sequence_length."
+                )
         _optional_positive_int(pipe, "lod_nm_min", "pipeline")
         _optional_positive_int(pipe, "lod_nm_max", "pipeline")
         if "lod_nm_min" in pipe and "lod_nm_max" in pipe:
@@ -780,6 +906,17 @@ def validate_physical_config(config: Mapping[str, Any], *, source: str = "config
                         dt_s,
                         "detection.decision_window_s",
                     )
+            if detection_cfg is not None and _decision_window_anchor(detection_cfg) == "offset":
+                _validate_offset_decision_window(
+                    detection_cfg,
+                    symbol_period_s=symbol_period_s,
+                    dt_s=dt_s,
+                    electrical_sample_rate_hz=_resolved_electrical_sample_rate_hz(
+                        noise_cfg or {},
+                        bandwidth_hz=_resolved_detection_bandwidth_hz(cfg, noise_cfg),
+                    ),
+                    min_decision_samples=min_decision_samples,
+                )
             if min_decision_samples is not None and symbol_period_s < min_decision_samples * dt_s:
                 required_decision_window_s = min_decision_samples * dt_s
                 raise ConfigValidationError(
@@ -1008,6 +1145,35 @@ def validate_launch_config_schema(config: Mapping[str, Any], *, source: str = "c
         raise ConfigValidationError(f"Dashboard launch configuration is missing required transmitter section(s): {joined}.")
 
     validate_physical_config(cfg, source=source)
+    reject_engine_warmup_symbols(cfg)
+    detection = cfg.get("detection")
+    if isinstance(detection, Mapping) and _decision_window_anchor(detection) == "offset":
+        raise ConfigValidationError(
+            "detection.decision_window_anchor 'offset' (a fixed readout window) is supported for "
+            "runs at a fixed symbol period only, such as direct src.pipeline.run_sequence calls. "
+            "The packaged analysis stages derive pipeline.symbol_period_s per point (distance, "
+            "guard-factor and symbol-period sweeps), where a fixed window cannot stay inside "
+            "every symbol. Use the 'tail' or 'start' anchor for stage runs."
+        )
+
+
+def reject_engine_warmup_symbols(config: Mapping[str, Any]) -> None:
+    """Refuse ``pipeline.warmup_symbols`` > 0 where the analysis layer would run the engine.
+
+    The packaged analysis stages count errors and fit thresholds over every
+    simulated symbol, so they do not support engine warm-up symbols.
+    """
+    pipeline = config.get("pipeline") if isinstance(config, Mapping) else None
+    if not isinstance(pipeline, Mapping) or pipeline.get("warmup_symbols") is None:
+        return
+    warmup_symbols = _nonnegative_int(pipeline["warmup_symbols"], "pipeline.warmup_symbols")
+    if warmup_symbols > 0:
+        raise ConfigValidationError(
+            f"pipeline.warmup_symbols={warmup_symbols} is not supported by the packaged analysis "
+            "stages of this release; it is supported for direct src.pipeline.run_sequence calls. "
+            "Remove it or set it to 0 for stage runs. The stages' own calibration warm-up is "
+            "set with analysis.calibration_warmup_symbols."
+        )
 
 
 def validate_dashboard_launch_config(config: Mapping[str, Any], *, source: str = "configuration") -> None:

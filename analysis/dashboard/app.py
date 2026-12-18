@@ -8,6 +8,13 @@ their invariants inside callbacks.
 
 from __future__ import annotations
 
+if not __package__:  # Run by path: this checkout goes first on the import path.
+    import sys
+    from pathlib import Path
+    _CHECKOUT_ROOT = str(next(p for p in Path(__file__).resolve().parents if (p / "analysis" / "__init__.py").is_file()))
+    if sys.path[:1] != [_CHECKOUT_ROOT]:
+        sys.path.insert(0, _CHECKOUT_ROOT)
+
 from contextlib import contextmanager, redirect_stderr
 from copy import deepcopy
 from dataclasses import replace
@@ -27,10 +34,15 @@ from typing import Any, Mapping, Sequence, cast
 import zipfile
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.append(str(PROJECT_ROOT))
 
 import altair as alt
+import matplotlib
+
+# Figures are drawn off-screen in Streamlit's script thread; an interactive GUI
+# backend would bind them to that thread and can abort the process when they are
+# garbage-collected from another one.
+if not os.environ.get("MPLBACKEND"):
+    matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
@@ -834,14 +846,25 @@ def _sync_navigation_state(public_key: str, options: Sequence[str], default: str
     return value
 
 
-def _remember_navigation_state(public_key: str, value: Any, options: Sequence[str], default: str) -> str:
+def _remember_navigation_state(
+    public_key: str,
+    value: Any,
+    options: Sequence[str],
+    default: str,
+    *,
+    widget_rendered: bool = False,
+) -> str:
+    """Store a navigation choice in the private key and, if still allowed, the widget key.
+
+    Streamlit forbids assigning a widget-bound key after its widget was created in
+    the same script run, so callers that run after the selector pass
+    ``widget_rendered=True`` and only the private key is updated; the next run's
+    ``_sync_navigation_state`` copies it to the widget key before the widget exists.
+    """
     sanitized = _sanitize_choice_state(value, options, default)
     st.session_state[NAVIGATION_STATE_KEYS[public_key]] = sanitized
-    try:
+    if not widget_rendered:
         st.session_state[public_key] = sanitized
-    except Exception as exc:
-        if exc.__class__.__name__ != "StreamlitAPIException":
-            raise
     return sanitized
 
 
@@ -9628,6 +9651,7 @@ def _render_results() -> None:
         selected_results_page,
         RESULTS_SECTION_OPTIONS,
         RESULTS_SECTION_OPTIONS[0],
+        widget_rendered=True,
     )
     if selected_results_page == "Workspace Manager":
         _render_workspace_manager()
@@ -9759,6 +9783,7 @@ def main() -> None:
         selected_dashboard_page,
         MAIN_SECTION_OPTIONS,
         MAIN_SECTION_OPTIONS[0],
+        widget_rendered=True,
     )
     previous_dashboard_page = st.session_state.get("_last_dashboard_page")
     if selected_dashboard_page != "Run setup" or previous_dashboard_page != "Run setup":

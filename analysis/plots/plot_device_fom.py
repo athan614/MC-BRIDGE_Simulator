@@ -7,6 +7,13 @@ not inserted as simulated samples.
 """
 from __future__ import annotations
 
+if not __package__:  # Run by path: this checkout goes first on the import path.
+    import sys
+    from pathlib import Path
+    _CHECKOUT_ROOT = str(next(p for p in Path(__file__).resolve().parents if (p / "analysis" / "__init__.py").is_file()))
+    if sys.path[:1] != [_CHECKOUT_ROOT]:
+        sys.path.insert(0, _CHECKOUT_ROOT)
+
 import argparse
 from pathlib import Path
 from typing import Dict, Optional
@@ -22,8 +29,6 @@ if not os.environ.get("MPLBACKEND"):
 import matplotlib.pyplot as plt
 
 project_root = Path(__file__).resolve().parents[2]
-if str(project_root) not in sys.path:
-    sys.path.append(str(project_root))
 
 results_dir = project_root / "results"
 data_dir = results_dir / "data"

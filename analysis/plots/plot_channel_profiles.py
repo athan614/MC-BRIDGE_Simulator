@@ -7,6 +7,13 @@ combinations are excluded rather than filled with surrogate curves.
 """
 from __future__ import annotations
 
+if not __package__:  # Run by path: this checkout goes first on the import path.
+    import sys
+    from pathlib import Path
+    _CHECKOUT_ROOT = str(next(p for p in Path(__file__).resolve().parents if (p / "analysis" / "__init__.py").is_file()))
+    if sys.path[:1] != [_CHECKOUT_ROOT]:
+        sys.path.insert(0, _CHECKOUT_ROOT)
+
 from pathlib import Path
 import sys
 from typing import List, Optional, Tuple
@@ -21,8 +28,6 @@ import numpy as np
 import pandas as pd
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.append(str(PROJECT_ROOT))
 
 from analysis.common.ieee_plot_style import apply_ieee_style
 DATA_DIR = PROJECT_ROOT / "results" / "data"

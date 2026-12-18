@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 import numpy as np
-from typing import Dict, Optional, Tuple, Any, cast, Union
+from typing import Dict, Optional, Tuple, Any, Union
 from src.constants import get_nt_params, ELEMENTARY_CHARGE, BOLTZMANN
 from src.mc_receiver.config_utils import deterministic_mode_enabled, resolve_oect_dc_current
 
@@ -343,12 +343,12 @@ def oect_current(
         i_flicker = np.zeros(n_samples, dtype=float)
         i_drift = np.zeros(n_samples, dtype=float)
     else:
-        complex_noise = rng.normal(size=n_freqs) + 1j * rng.normal(size=n_freqs)
-
+        # White thermal PSD up to the detection bandwidth, synthesised like the
+        # other components, so the series variance is psd_thermal * effective_B.
         psd_thermal = 4.0 * BOLTZMANN * T / R_ch
         effective_B = min(B_det, fs / 2.0)
-        thermal_scale = np.sqrt(psd_thermal * effective_B / 2.0)
-        i_thermal = cast(np.ndarray, np.fft.irfft(complex_noise * thermal_scale, n=n_samples))
+        psd_thermal_band = np.where(freqs <= effective_B, psd_thermal, 0.0)
+        i_thermal = _rfft_series_from_one_sided_psd(psd_thermal_band, fs, n_samples, rng)
 
         K_f = alpha_H / N_c
         psd_flicker = K_f * I_DC**2 / freqs_safe
@@ -426,11 +426,16 @@ def oect_current_batch(
     # Independent spectra are drawn for thermal, flicker, and drift components.
     complex_noise_all = rng.normal(size=(n_batch, 3, n_freqs)) + 1j * rng.normal(size=(n_batch, 3, n_freqs))
 
+    # White thermal PSD up to the detection bandwidth, synthesised like flicker
+    # and drift, so the series variance is psd_thermal * effective_B.
     psd_thermal = 4 * BOLTZMANN * T / R_ch
     effective_B = min(B_det, fs / 2)
-    thermal_scale = np.sqrt(psd_thermal * effective_B / 2)
+    psd_thermal_band = np.where(freqs <= effective_B, psd_thermal, 0.0)
+    thermal_scale = np.sqrt(psd_thermal_band * fs * n_time / 4.0)
     
-    thermal_fft_batch = complex_noise_all[:, 0, :] * thermal_scale
+    thermal_fft_batch = complex_noise_all[:, 0, :] * thermal_scale[np.newaxis, :]
+    thermal_fft_batch[:, 0] = 0.0
+    thermal_fft_batch[:, -1] = 0.0
     i_thermal_batch = np.fft.irfft(thermal_fft_batch, n=n_time, axis=1)
     
     # Flicker and drift use the same PSD shape for each batch, with independent draws.

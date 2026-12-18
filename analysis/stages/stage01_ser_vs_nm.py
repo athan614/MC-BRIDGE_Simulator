@@ -9,11 +9,19 @@ and branch metadata.
 
 from __future__ import annotations
 
+if not __package__:  # Run by path: this checkout goes first on the import path.
+    import sys
+    from pathlib import Path
+    _CHECKOUT_ROOT = str(next(p for p in Path(__file__).resolve().parents if (p / "analysis" / "__init__.py").is_file()))
+    if sys.path[:1] != [_CHECKOUT_ROOT]:
+        sys.path.insert(0, _CHECKOUT_ROOT)
+
 from typing import Any, Sequence
 
 import pandas as pd
 
 from analysis.services import stage_results
+from analysis.services.calibration import calibration_seeds_for_evaluation
 from analysis.stages.base import core_stage
 from analysis.stages.runtime import AnalysisStageContext, close_progress
 
@@ -43,7 +51,8 @@ def execute(context: AnalysisStageContext, backend: Any) -> None:
 
     if mode in ["CSK", "Hybrid"]:
         print(f"\n📊 Initial calibration for {mode} mode...")
-        cal_seeds = list(range(10))
+        # The IDs 0..9, as the sweep's own calibration, unless an evaluation seed uses one.
+        cal_seeds = calibration_seeds_for_evaluation(context.seeds, 10)
         calibration_bar = None
         if context.hierarchy_supported:
             calibration_bar = context.pm.task(
@@ -152,6 +161,9 @@ def execute(context: AnalysisStageContext, backend: Any) -> None:
                     print(f"✅ SER auto-refine appended; branch updated: {ser_csv_branch.name}")
             else:
                 print("ℹ️  SER auto-refine: no bracket found or all refine Nm already present.")
+        except stage_results.SupersededRowsArchiveError:
+            # The table was left unchanged because the rows it would drop could not be kept.
+            raise
         except Exception as exc:
             print(f"⚠️  SER auto-refine failed: {exc}")
 

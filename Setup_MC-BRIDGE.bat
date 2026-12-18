@@ -42,7 +42,7 @@ exit /b 2
 
 :args_done
 echo.
-echo === MC-BRIDGE v1.0 one-click setup ===
+echo === MC-BRIDGE v1.1 one-click setup ===
 echo Repository: %CD%
 echo.
 

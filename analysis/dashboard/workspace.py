@@ -37,6 +37,7 @@ from analysis.common.maintenance_suite import (
     clear_threshold_cache,
     reset_stage,
     resolve_stage_reset_targets,
+    threshold_cache_files,
 )
 from analysis.dashboard.state_paths import dashboard_state_dir, dashboard_state_dir_is_overridden
 from analysis.dashboard.stage_details import infer_stage_id, stage_detail, stage_ids_from_metadata
@@ -1661,11 +1662,8 @@ def summarize_artifact_collection(paths: Iterable[Path]) -> list[dict[str, Any]]
 
 
 def preview_threshold_cache(modes: Iterable[str] | None = None) -> list[Path]:
-    mode_tokens = _normalized_mode_tokens(modes)
-    paths = sorted(CACHE_DIR.glob("thresholds_*.json"))
-    if not mode_tokens:
-        return paths
-    return [path for path in paths if any(token in path.name.lower() for token in mode_tokens)]
+    # The same files that run_clear_threshold_cache removes.
+    return threshold_cache_files(PROJECT_ROOT, _normalized_mode_tokens(modes))
 
 
 def preview_seed_cache(sweeps: Iterable[str] | None = None, modes: Iterable[str] | None = None) -> list[Path]:

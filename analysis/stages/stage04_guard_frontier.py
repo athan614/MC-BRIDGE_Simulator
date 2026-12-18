@@ -7,16 +7,35 @@ only; it does not extrapolate beyond the configured guard or distance grid.
 
 from __future__ import annotations
 
+if not __package__:  # Run by path: this checkout goes first on the import path.
+    import sys
+    from pathlib import Path
+    _CHECKOUT_ROOT = str(next(p for p in Path(__file__).resolve().parents if (p / "analysis" / "__init__.py").is_file()))
+    if sys.path[:1] != [_CHECKOUT_ROOT]:
+        sys.path.insert(0, _CHECKOUT_ROOT)
+
 import math
 from copy import deepcopy
-from typing import Any, List, Optional, Sequence
+from typing import Any, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
 
 from analysis.services import stage_results
+from analysis.services.calibration import calibration_seeds_for_evaluation
 from analysis.stages.base import core_stage
 from analysis.stages.runtime import AnalysisStageContext, close_progress
+
+
+def isi_anchor_probe_seeds(seeds: Sequence[int]) -> Tuple[List[int], List[int]]:
+    """Return the evaluation seeds of the ISI anchor probe and the seeds its thresholds are fitted on.
+
+    The probe evaluates the first three seeds. Its calibration keeps the IDs
+    0..3 unless a probe seed uses one of them; then it uses derived IDs that no
+    probe seed uses.
+    """
+    probe_seeds = [int(seed) for seed in list(seeds)[: min(3, len(seeds))]]
+    return probe_seeds, calibration_seeds_for_evaluation(probe_seeds, 4)
 
 
 def execute(context: AnalysisStageContext, backend: Any) -> None:
@@ -204,8 +223,7 @@ def execute(context: AnalysisStageContext, backend: Any) -> None:
         nm_cap = float(cfg.get("analysis", {}).get("isi_nm_cap", nm_cap_default))
         if not (math.isfinite(nm_cap) and nm_cap > 0.0):
             nm_cap = nm_cap_default
-        probe_seeds = context.seeds[: min(3, len(context.seeds))]
-        probe_cal_seeds = list(range(4))
+        probe_seeds, probe_cal_seeds = isi_anchor_probe_seeds(context.seeds)
 
         def _probe_ser_at_nm(nm_val: float) -> float:
             cfg_probe = deepcopy(cfg)
@@ -213,11 +231,10 @@ def execute(context: AnalysisStageContext, backend: Any) -> None:
             cfg_probe["collect_isi_metrics"] = True
             cfg_probe["pipeline"]["Nm_per_symbol"] = nm_val
             backend._apply_sweep_param(cfg_probe, "pipeline.guard_factor", probe_guard)
-            try:
-                thresholds = backend.calibrate_thresholds_cached(cfg_probe, probe_cal_seeds, args.recalibrate)
-                backend._apply_thresholds_into_cfg(cfg_probe, thresholds)
-            except Exception:
-                pass
+            # A calibration error stops the probe: without thresholds for this point
+            # the probe would decide with the thresholds already in the configuration.
+            thresholds = backend.calibrate_thresholds_cached(cfg_probe, probe_cal_seeds, args.recalibrate)
+            backend._apply_thresholds_into_cfg(cfg_probe, thresholds)
             total_err = 0
             total_sym = 0
             for seed in probe_seeds:
@@ -345,7 +362,7 @@ def execute(context: AnalysisStageContext, backend: Any) -> None:
             resume=bool(args.resume),
         )
     else:
-        print(f"\n3. ISI trade-off sweep skipped by --isi-sweep={args.isi_sweep}.")
+        print(f"\n4. Hybrid ISI-distance grid not written: it is computed for Hybrid only (mode {mode}).")
 
     try:
         frontier_values_raw = analysis_cfg.get("stage4_guard_values_frontier", None)

@@ -845,7 +845,8 @@ def test_summarize_workspace_groups_aggregates_parent_scope() -> None:
     assert groups[0]["count"] == 2
     assert groups[0]["size_bytes"] == 8
     assert groups[0]["size_label"] == "8.0 B"
-    assert groups[0]["modified_label"] == "1970-01-01 00:00:30"
+    assert groups[0]["modified"] == 30.0
+    assert groups[0]["modified_label"] == time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(30.0))
 
 
 def test_filter_workspace_groups_supports_suffix_and_directory_groups() -> None:

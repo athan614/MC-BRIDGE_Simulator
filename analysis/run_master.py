@@ -12,6 +12,14 @@ being silently combined.
 """
 
 from __future__ import annotations
+
+if not __package__:  # Run by path: this checkout goes first on the import path.
+    import sys
+    from pathlib import Path
+    _CHECKOUT_ROOT = str(next(p for p in Path(__file__).resolve().parents if (p / "analysis" / "__init__.py").is_file()))
+    if sys.path[:1] != [_CHECKOUT_ROOT]:
+        sys.path.insert(0, _CHECKOUT_ROOT)
+
 import argparse
 import csv
 import hashlib
@@ -61,9 +69,7 @@ else:
             """Fallback TclError for environments without tkinter"""
             pass
 
-# Direct script execution needs the repository root on the import path.
 project_root = Path(__file__).resolve().parents[1]
-sys.path.append(str(project_root))
 
 from analysis.stages.shared import split_cli_tokens
 
@@ -77,6 +83,7 @@ RUN_MASTER_PRESET_ENV = "MCVD_RUN_PRESET"
 _SUBPROCESS_STREAM_LOCK = threading.Lock()
 
 from analysis.common.ui_progress import ProgressManager
+from analysis.common.child_process import child_env
 from analysis.common.log_utils import configure_unicode_output, scoped_log_prefix, setup_tee_logging, tee_logging_active, utf8_child_env
 from analysis.common.config_runtime import DEFAULT_CONFIG_PATH, load_raw_config, resolve_config_path
 from analysis.common.config_validation import validate_launch_config_schema
@@ -438,6 +445,7 @@ def _build_fingerprint_payload(args: argparse.Namespace) -> Dict[str, Any]:
 
 _RUN_FINGERPRINT_EXCLUDED_FIELDS = {
     "yes",
+    "resume",
     "reset",
     "progress",
     "logdir",
@@ -708,6 +716,25 @@ def _pump_subprocess_output(stream: Any, label: Optional[str] = None) -> None:
         except Exception:
             pass
 
+def _tracked_child_env(args: argparse.Namespace) -> Dict[str, str]:
+    """Environment of every stage, study and figure child of the master runner.
+
+    UTF-8 output, the transcript links of the active run, and this checkout
+    first on ``PYTHONPATH`` so that the child imports the same code.
+    """
+    env = child_env(utf8_child_env())
+    active_transcript = get_active_recorder()
+    if active_transcript is not None and not getattr(args, "no_transcript", False):
+        env[TRANSCRIPT_SESSION_ENV] = active_transcript.session_id
+        env[TRANSCRIPT_PARENT_RUN_ENV] = active_transcript.run_id
+        env.pop(TRANSCRIPT_RUN_ENV, None)
+    elif getattr(args, "no_transcript", False):
+        env.pop(TRANSCRIPT_SESSION_ENV, None)
+        env.pop(TRANSCRIPT_PARENT_RUN_ENV, None)
+        env.pop(TRANSCRIPT_RUN_ENV, None)
+    return env
+
+
 def _run(cmd: List[str]) -> int:
     """Run a command streaming output; return return-code. Propagate Ctrl+C."""
     creationflags = 0
@@ -716,7 +743,7 @@ def _run(cmd: List[str]) -> int:
         creationflags = 0x00000200  # CREATE_NEW_PROCESS_GROUP
     else:
         preexec_fn = getattr(os, 'setsid', None)
-    proc = subprocess.Popen(cmd, cwd=project_root,
+    proc = subprocess.Popen(cmd, cwd=project_root, env=child_env(),
                             creationflags=creationflags, preexec_fn=preexec_fn)
     try:
         return proc.wait()
@@ -1484,7 +1511,6 @@ def _apply_preset_config(args: argparse.Namespace, parser: argparse.ArgumentPars
         _set_if_default("watchdog_secs", 0)
         _set_if_default("nonlod_watchdog_secs", DEFAULT_NONLOD_WATCHDOG_SECS)
         _set_if_default("ts_warn_only", True)
-        _set_if_default("lod_max_nm", 1000000)
         if not explicit_lod_seq_len:
             args.lod_seq_len = 600
         if not explicit_lod_validate_seq_len:
@@ -1759,8 +1785,9 @@ def build_argument_parser() -> argparse.ArgumentParser:
                    help="Maximum pool restarts triggered by a single seed before aborting (pass-through).")
     p.add_argument("--guard-max-ts", type=float, default=0.0,
                    help="Cap guard-factor sweeps when symbol period exceeds this many seconds (0 disables; pass-through).")
-    p.add_argument("--lod-max-nm", type=int, default=1000000,
-                help="Upper bound for Nm during LoD search (default: 1000000; pass-through)")
+    p.add_argument("--lod-max-nm", type=int, default=None,
+                help="Upper bound for Nm during LoD search (default: pipeline.lod_nm_max of the "
+                     "configuration, else 1000000; pass-through)")
     # Optimization tuning (pass-through to run_final_analysis.py)
     p.add_argument("--cal-eps-rel", type=float, default=0.01,
                    help="Adaptive calibration convergence threshold (pass-through)")
@@ -2051,7 +2078,14 @@ def main() -> None:  # pyright: ignore[reportGeneralTypeIssues]
         except Exception as exc:
             print(f"⚠️  Could not read resume state ({exc}); skipping --clear-run-state.")
             clear_steps = None
-        if clear_steps:
+        if clear_steps and getattr(args, "maintenance_dry_run", False):
+            # A dry run reports the steps and leaves the resume state untouched.
+            for step in clear_steps:
+                if state.get(step) is not None:
+                    print(f"  [dry-run] would clear resume step '{step}' from run_master_state.json")
+                else:
+                    print(f"  [dry-run] resume step '{step}' not found in run_master_state.json")
+        elif clear_steps:
             for step in clear_steps:
                 removed = state.pop(step, None)
                 if removed is not None:
@@ -2533,17 +2567,7 @@ def main() -> None:  # pyright: ignore[reportGeneralTypeIssues]
                 "creationflags": creationflags,
                 "preexec_fn": preexec_fn,
             }
-            env = utf8_child_env()
-            active_transcript = get_active_recorder()
-            if active_transcript is not None and not getattr(args, "no_transcript", False):
-                env[TRANSCRIPT_SESSION_ENV] = active_transcript.session_id
-                env[TRANSCRIPT_PARENT_RUN_ENV] = active_transcript.run_id
-                env.pop(TRANSCRIPT_RUN_ENV, None)
-            elif getattr(args, "no_transcript", False):
-                env.pop(TRANSCRIPT_SESSION_ENV, None)
-                env.pop(TRANSCRIPT_PARENT_RUN_ENV, None)
-                env.pop(TRANSCRIPT_RUN_ENV, None)
-            popen_kwargs["env"] = env
+            popen_kwargs["env"] = _tracked_child_env(args)
             if stream_label:
                 popen_kwargs.update(
                     {

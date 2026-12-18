@@ -7,6 +7,13 @@ only from the same branch and anchor contract.
 
 from __future__ import annotations
 
+if not __package__:  # Run by path: this checkout goes first on the import path.
+    import sys
+    from pathlib import Path
+    _CHECKOUT_ROOT = str(next(p for p in Path(__file__).resolve().parents if (p / "analysis" / "__init__.py").is_file()))
+    if sys.path[:1] != [_CHECKOUT_ROOT]:
+        sys.path.insert(0, _CHECKOUT_ROOT)
+
 import argparse
 import copy
 import math
@@ -39,6 +46,8 @@ from analysis.run_final_analysis import (
     write_seed_cache,
 )
 from analysis.services import stage_results
+from analysis.services.calibration import CALIBRATION_SEED_SCHEME, disjoint_calibration_seeds
+from analysis.services.sweeps import clear_seed_failure, is_sample_budget_refusal, last_seed_failure
 from analysis.stages.shared import project_root
 from analysis.stages.stage09_ts_anchors import (
     build_stage09_cache_tag,
@@ -320,6 +329,24 @@ def _resolve_anchor_nm(
     return anchor_nm, "config"
 
 
+class Stage09PointSkipped(Exception):
+    """No seed of a Stage 9 point returned a result; the point gets no row."""
+
+    def __init__(self, reason: str, *, budget_refused: bool) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.budget_refused = budget_refused
+
+
+def _warn(message: str) -> None:
+    print(f"WARNING: {message}", flush=True)
+
+
+def _sweep_cache_tag(cfg: Dict[str, Any], anchor_distance: float, anchor_nm: float) -> str:
+    """Identity of seed caches and CSV rows; includes the calibration seed scheme."""
+    return f"{build_stage09_cache_tag(cfg, anchor_distance, anchor_nm)}_cal{CALIBRATION_SEED_SCHEME}"
+
+
 def _collect_point(
     cfg_base: Dict[str, Any],
     symbol_period: float,
@@ -361,22 +388,42 @@ def _collect_point(
         seeds_to_run = [int(seed) for seed in seeds]
 
     if seeds_to_run:
-        cal_seeds = list(range(max(6, len(seeds))))
-        thresholds = calibrate_thresholds_cached(cfg, cal_seeds)
+        # Thresholds are fitted on records that share no seed ID with the evaluation records.
+        cal_seeds = disjoint_calibration_seeds(seeds, max(6, len(seeds)))
+        try:
+            thresholds = calibrate_thresholds_cached(cfg, cal_seeds)
+        except Exception as exc:
+            # Without thresholds no seed of this point can be evaluated.
+            reason = f"threshold calibration: {type(exc).__name__}: {exc}"
+            raise Stage09PointSkipped(reason, budget_refused=is_sample_budget_refusal(reason)) from exc
         for key, value in thresholds.items():
             if isinstance(key, str) and key.startswith("noise."):
                 cfg.setdefault("noise", {})[key.split(".", 1)[1]] = value
             else:
                 cfg["pipeline"][key] = value
 
+        failed_seeds = 0
+        budget_refused_seeds = 0
+        last_error = ""
         for seed in seeds_to_run:
             run_cfg = copy.deepcopy(cfg)
             run_cfg["pipeline"]["random_seed"] = int(seed)
+            clear_seed_failure()
             result = run_single_instance(run_cfg, int(seed), attach_isi_meta=True)
             if result:
                 result["__seed"] = int(seed)
                 results.append(result)
                 write_seed_cache(mode_name, "snr_vs_ts", symbol_period, seed, result, cache_use_ctrl, cache_tag)
+            else:
+                failed_seeds += 1
+                last_error = last_seed_failure() or f"seed {seed}: no result returned"
+                if is_sample_budget_refusal(last_error):
+                    budget_refused_seeds += 1
+        if not results:
+            raise Stage09PointSkipped(
+                last_error or "no seed returned a result (the error of each seed is printed above)",
+                budget_refused=0 < failed_seeds == budget_refused_seeds,
+            )
 
     csk_levels = int(cfg["pipeline"].get("csk_levels", 4))
     metrics = aggregate_ts_metrics(results, csk_levels)
@@ -551,7 +598,9 @@ def main() -> int:
     )
     multipliers = _parse_ts_grid(args.ts_grid)
     corr_mode = _current_correlation_mode(cfg)
-    cache_tag = build_stage09_cache_tag(cfg, anchor_distance, anchor_nm)
+    # The evaluation IDs are range(args.seeds). Changing the count can also
+    # change the fitted thresholds, so it must invalidate both storage layers.
+    cache_tag = f"{_sweep_cache_tag(cfg, anchor_distance, anchor_nm)}_n{len(seeds)}"
     resume_enabled = bool(args.resume and not args.force)
     expected_use_ctrl = bool(cfg.get("pipeline", {}).get("use_control_channel", True))
     if str(cfg.get("pipeline", {}).get("channel_profile", "tri")) in ("single", "dual"):
@@ -616,6 +665,10 @@ def main() -> int:
         total=len(multipliers),
         desc=f"Stage 09 | {args.mode} Ts sweep",
     )
+    sweep_label = f"Stage 09 {args.mode} Ts sweep ({ctrl_label}, {distance_label})"
+    skipped_points: List[str] = []
+    budget_refused_points = 0
+    last_skip_reason = ""
     for multiplier in multipliers:
         if hasattr(progress, "set_description"):
             progress.set_description(
@@ -626,7 +679,19 @@ def main() -> int:
             progress.update(1)
             continue
         symbol_period = ts_base * multiplier
-        metrics = _collect_point(cfg, symbol_period, anchor_nm, seeds, resume=resume_enabled, cache_tag=cache_tag)
+        try:
+            metrics = _collect_point(cfg, symbol_period, anchor_nm, seeds, resume=resume_enabled, cache_tag=cache_tag)
+        except Stage09PointSkipped as skip:
+            # The point gets no row; say so, with the engine's reason.
+            skipped_points.append(f"{multiplier:g}")
+            last_skip_reason = skip.reason
+            budget_refused_points += int(skip.budget_refused)
+            _warn(
+                f"{sweep_label}: point Ts_multiplier={multiplier:g} skipped, no row written: "
+                f"none of {len(seeds)} seed(s) returned a result; last error: {skip.reason}"
+            )
+            progress.update(1)
+            continue
         metrics["Ts_multiplier"] = multiplier
         metrics["distance_um"] = anchor_distance
         metrics["mode"] = args.mode
@@ -640,6 +705,25 @@ def main() -> int:
         rows.append(metrics)
         progress.update(1)
     progress.close()
+
+    if skipped_points:
+        points = f"Ts_multiplier = {', '.join(skipped_points)}"
+        _warn(f"{sweep_label}: {len(skipped_points)} point(s) skipped without a row ({points})")
+        if not rows:
+            # The sweep ends with an error whatever the reason. The suite starts one process per
+            # multiplier and merges the part tables it finds, so a process that ended normally
+            # without writing its table would let the table of an earlier run stand in its place.
+            progress_manager.stop()
+            if budget_refused_points == len(skipped_points):
+                cause = "the engine refuses the record of every point for a sample budget"
+            else:
+                cause = f"no seed returned a result at any of the {len(skipped_points)} point(s)"
+            print(
+                f"ERROR: {sweep_label}: no row was written: {cause} ({points}); "
+                f"last error: {last_skip_reason}; {csv_path.name} not written",
+                flush=True,
+            )
+            return 1
 
     df = pd.DataFrame(rows)
     if not df.empty:

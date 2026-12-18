@@ -10,6 +10,7 @@ import pytest
 import yaml
 
 from analysis import core_analysis_backend as core
+from analysis.common import config_validation
 from analysis.common.config_validation import ConfigValidationError, validate_dashboard_launch_config, validate_physical_config
 from src import pipeline
 
@@ -710,3 +711,252 @@ def test_excessive_symbol_sample_budget_is_rejected_by_preflight_or_pipeline(mon
         match="sample|budget|Ts|dt|sequence",
     ):
         pipeline.run_sequence(cfg)
+
+
+def _offset_config(start_s: object = 24.0, window_s: float = 36.0, anchor: object = "offset") -> dict:
+    cfg = deepcopy(_default_config())
+    cfg["detection"].update(
+        {
+            "decision_window_policy": "fixed",
+            "decision_window_s": window_s,
+            "decision_window_anchor": anchor,
+            "decision_window_start_s": start_s,
+        }
+    )
+    return cfg
+
+
+@pytest.mark.parametrize("anchor", ["offset", " Offset ", "OFFSET"])
+def test_validate_physical_config_accepts_offset_window_inside_the_symbol(anchor: str) -> None:
+    validate_physical_config(_offset_config(anchor=anchor))
+    validate_physical_config(_offset_config(start_s=0.0, window_s=60.0, anchor=anchor))
+
+
+@pytest.mark.parametrize("anchor", ["start", "tail", "end", " Tail ", "END"])
+def test_validate_physical_config_accepts_engine_anchors(anchor: str) -> None:
+    cfg = deepcopy(_default_config())
+    cfg["detection"]["decision_window_anchor"] = anchor
+    validate_physical_config(cfg)
+
+
+@pytest.mark.parametrize("anchor", ["middle", "", "offset_s"])
+def test_validate_physical_config_rejects_unknown_anchor(anchor: str) -> None:
+    cfg = deepcopy(_default_config())
+    cfg["detection"]["decision_window_anchor"] = anchor
+
+    with pytest.raises(ConfigValidationError, match="decision_window_anchor must be one of"):
+        validate_physical_config(cfg)
+
+
+# The tokens of the branches of src.pipeline._resolve_decision_window.
+DECISION_WINDOW_POLICIES = (
+    "fixed",
+    "fixed_window",
+    "seconds",
+    "frac",
+    "fraction",
+    "fraction_of_ts",
+    "full",
+    "full_ts",
+    "tail",
+    "tail_fraction",
+    "ts",
+)
+FIXED_DECISION_WINDOW_POLICIES = ("fixed", "fixed_window", "seconds")
+
+
+@pytest.mark.parametrize(
+    "policy",
+    list(DECISION_WINDOW_POLICIES)
+    + [" fraction_of_ts", "Fraction_of_Ts ", "FULL_TS", " Fixed ", "fraction_of_Ts", " Fixed_Window", "SECONDS "],
+)
+def test_validate_physical_config_accepts_engine_window_policies(policy: str) -> None:
+    cfg = deepcopy(_default_config())
+    cfg["detection"]["decision_window_policy"] = policy
+
+    validate_physical_config(cfg)
+
+
+def test_validate_physical_config_accepts_missing_window_policy() -> None:
+    cfg = deepcopy(_default_config())
+    cfg["detection"].pop("decision_window_policy")
+    validate_physical_config(cfg)
+
+
+def test_validate_physical_config_rejects_null_window_policy_like_the_engine() -> None:
+    cfg = deepcopy(_default_config())
+    cfg["detection"]["decision_window_policy"] = None
+
+    with pytest.raises(ConfigValidationError) as validator_error:
+        validate_physical_config(cfg)
+    with pytest.raises(ValueError) as engine_error:
+        pipeline._resolve_decision_window(deepcopy(cfg), 6.0, 0.01)
+
+    assert str(validator_error.value) == str(engine_error.value)
+    assert "Omit the key to use fraction_of_ts" in str(validator_error.value)
+
+
+@pytest.mark.parametrize("policy", ["fractional", "", "auto", "none", "fixed window", "fraction of ts", "full-ts"])
+def test_validate_physical_config_rejects_unknown_window_policy(policy: str) -> None:
+    cfg = deepcopy(_default_config())
+    cfg["detection"]["decision_window_policy"] = policy
+
+    with pytest.raises(ConfigValidationError, match="decision_window_policy must be one of"):
+        validate_physical_config(cfg)
+
+
+@pytest.mark.parametrize("policy", DECISION_WINDOW_POLICIES)
+def test_validator_window_policies_are_engine_branches(policy: str) -> None:
+    cfg = {
+        "detection": {
+            "decision_window_policy": policy,
+            "decision_window_s": 0.3,
+            "decision_window_fraction": 0.5,
+            "decision_window_anchor": "tail",
+        },
+        "pipeline": {},
+    }
+
+    window_s = pipeline._resolve_decision_window(cfg, 1.0, 0.01)
+
+    if policy in FIXED_DECISION_WINDOW_POLICIES:
+        assert window_s == pytest.approx(0.3)
+    elif policy in ("full_ts", "full", "ts"):
+        assert window_s == pytest.approx(1.0)
+    else:
+        assert window_s == pytest.approx(0.5)
+
+
+def test_validator_window_token_sets_equal_the_engine_sets() -> None:
+    assert config_validation.DECISION_WINDOW_POLICIES == set(pipeline._DECISION_WINDOW_POLICIES)
+    assert config_validation.NON_FIXED_DECISION_WINDOW_POLICIES == (
+        set(pipeline._DECISION_WINDOW_FULL_POLICIES) | set(pipeline._DECISION_WINDOW_FRACTION_POLICIES)
+    )
+    assert config_validation.DECISION_WINDOW_ANCHORS == set(pipeline._DECISION_WINDOW_ANCHORS)
+    assert set(DECISION_WINDOW_POLICIES) == set(pipeline._DECISION_WINDOW_POLICIES)
+
+
+def _accepts(check) -> bool:
+    try:
+        check()
+    except ValueError:
+        return False
+    return True
+
+
+_POLICY_SPELLINGS = list(DECISION_WINDOW_POLICIES) + [
+    " Fixed_Window ",
+    "SECONDS",
+    "Full",
+    None,
+    "",
+    "none",
+    "fixed window",
+    "fixed-window",
+    "second",
+    "fractional",
+    "auto",
+    "full-ts",
+    0,
+]
+
+
+@pytest.mark.parametrize("policy", _POLICY_SPELLINGS)
+def test_validator_and_engine_accept_the_same_window_policies(policy: object) -> None:
+    validator_cfg = deepcopy(_default_config())
+    validator_cfg["detection"]["decision_window_policy"] = policy
+    engine_cfg = {
+        "detection": {"decision_window_policy": policy, "decision_window_s": 0.3, "decision_window_fraction": 0.5},
+        "pipeline": {},
+    }
+
+    assert _accepts(lambda: validate_physical_config(validator_cfg)) == _accepts(
+        lambda: pipeline._resolve_decision_window(engine_cfg, 1.0, 0.01)
+    )
+
+
+_ANCHOR_SPELLINGS = ["start", "tail", "end", "offset", " Tail ", "END", " Offset", None, "", "middle", "offset_s", 0]
+
+
+@pytest.mark.parametrize("anchor", _ANCHOR_SPELLINGS)
+def test_validator_and_engine_accept_the_same_window_anchors(anchor: object) -> None:
+    offset = anchor is not None and str(anchor).strip().lower() == "offset"
+    validator_cfg = _offset_config(start_s=0.0, window_s=36.0, anchor=anchor)
+    engine_cfg = {
+        "detection": {
+            "decision_window_policy": "fixed",
+            "decision_window_s": 0.3,
+            "decision_window_anchor": anchor,
+            "decision_window_start_s": 0.0,
+        },
+        "pipeline": {},
+        "noise": {"sample_rate_Hz": 200.0},
+    }
+    if not offset:
+        validator_cfg["detection"].pop("decision_window_start_s")
+        engine_cfg["detection"].pop("decision_window_start_s")
+
+    validator_accepts = _accepts(lambda: validate_physical_config(validator_cfg))
+    engine_accepts = _accepts(lambda: pipeline._resolve_decision_window(engine_cfg, 1.0, 0.01))
+
+    assert validator_accepts == engine_accepts
+    assert validator_accepts == (anchor is None or str(anchor).strip().lower() in ("start", "tail", "end", "offset"))
+
+
+@pytest.mark.parametrize(
+    ("start_s", "window_s", "sample_rate_hz", "match"),
+    [
+        (30.0, 36.0, 200.0, "must not exceed pipeline.symbol_period_s"),
+        (24.005, 36.0, 200.0, "integer multiple of sim.dt_s"),
+        (20.01, 36.0, 128.0, "integer number of electrical samples"),
+        (24.0, 0.1, 200.0, "uses detection.decision_window_s exactly"),
+    ],
+)
+def test_validate_physical_config_rejects_offset_window_the_engine_refuses(
+    start_s: float, window_s: float, sample_rate_hz: float, match: str
+) -> None:
+    cfg = _offset_config(start_s=start_s, window_s=window_s)
+    cfg["noise"]["sample_rate_Hz"] = sample_rate_hz
+
+    with pytest.raises(ConfigValidationError, match=match):
+        validate_physical_config(cfg)
+    with pytest.raises(ValueError, match=match):
+        pipeline._resolve_decision_window(deepcopy(cfg), 60.0, 0.01)
+
+
+def test_launch_validation_refuses_offset_window_for_stage_runs() -> None:
+    cfg = _offset_config()
+    validate_physical_config(cfg)
+
+    with pytest.raises(ConfigValidationError, match="fixed symbol period only"):
+        validate_dashboard_launch_config(cfg, source="dashboard override")
+    with pytest.raises(ConfigValidationError, match="fixed symbol period only"):
+        core.preprocess_config_full(cfg)
+
+
+def test_validate_physical_config_rejects_conflicting_site_counts() -> None:
+    cfg = deepcopy(_default_config())
+    cfg["N_apt"] = 6_000_000
+
+    with pytest.raises(ConfigValidationError) as excinfo:
+        validate_physical_config(cfg)
+
+    message = str(excinfo.value)
+    assert "N_apt (6000000)" in message
+    assert "binding.N_sites (200000000)" in message
+    assert "uses binding.N_sites" in message
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda cfg: cfg.__setitem__("N_apt", 2e8),
+        lambda cfg: cfg["binding"].__setitem__("N_sites", 200_000_000),
+        lambda cfg: cfg["binding"].pop("N_sites"),
+        lambda cfg: cfg["binding"].__setitem__("N_sites_da", 6_000_000),
+    ],
+)
+def test_validate_physical_config_accepts_consistent_site_counts(edit) -> None:
+    cfg = deepcopy(_default_config())
+    edit(cfg)
+    validate_physical_config(cfg)

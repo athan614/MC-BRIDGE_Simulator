@@ -180,7 +180,7 @@ def get_nt_params(config: Dict[str, Any], nt_type: str) -> Dict[str, Any]:
     params = config['neurotransmitters'][nt_type].copy()
     
     if 'q_eff_e' in params:
-        # ``legacy_divide_lambda`` reproduces the published baseline. The
+        # ``legacy_divide_lambda`` is the historical default. The
         # ``lumped`` policy supports calibrated q_eff values that already
         # include tissue effects, avoiding a second tortuosity correction.
         raw_q = convert_to_numeric(params['q_eff_e'])

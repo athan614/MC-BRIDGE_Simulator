@@ -32,6 +32,13 @@ results/figures/fig_sensitivity_ctrl_regime_ctrl_delta_{mode}{suffix}.png
 """
 from __future__ import annotations
 
+if not __package__:  # Run by path: this checkout goes first on the import path.
+    import sys
+    from pathlib import Path
+    _CHECKOUT_ROOT = str(next(p for p in Path(__file__).resolve().parents if (p / "analysis" / "__init__.py").is_file()))
+    if sys.path[:1] != [_CHECKOUT_ROOT]:
+        sys.path.insert(0, _CHECKOUT_ROOT)
+
 import argparse
 import atexit
 import copy
@@ -40,6 +47,7 @@ import json
 import math
 import os
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Set, cast, Mapping
@@ -58,7 +66,6 @@ import yaml
 from tqdm import tqdm
 
 project_root = Path(__file__).resolve().parents[2]
-sys.path.append(str(project_root))
 
 from analysis.common.ieee_plot_style import apply_ieee_style
 from analysis.common.ui_progress import ProgressManager
@@ -74,6 +81,7 @@ from analysis.run_final_analysis import (
     worker_init,
     CPU_CONFIG,
 )
+from analysis.services.calibration import CALIBRATION_SEED_SCHEME, disjoint_calibration_seeds
 from src.pipeline import _resolve_decision_window
 
 MetricDict = Dict[str, float]
@@ -120,7 +128,8 @@ def _build_stage8_freeze_snapshots(
     seeds: Sequence[int],
 ) -> Dict[bool, Dict[str, Any]]:
     snapshots: Dict[bool, Dict[str, Any]] = {}
-    cal_seeds = list(range(max(6, len(seeds))))
+    # Frozen thresholds are fitted on records that share no seed ID with the evaluation records.
+    cal_seeds = disjoint_calibration_seeds(seeds, max(6, len(seeds)))
     for use_ctrl in ctrl_states:
         cfg_snap = copy.deepcopy(base_cfg)
         cfg_snap.setdefault("pipeline", {})
@@ -380,6 +389,9 @@ def _build_run_tag(
         "seeds": int(getattr(args, "seeds", 0)),
         "target_ser": float(getattr(args, "target_ser", 0.0)),
         "cfg_hash": _hash_config(base_cfg),
+        "calibration_seed_scheme": CALIBRATION_SEED_SCHEME,
+        # Frozen and per-point thresholds give different rows; they never share a tag.
+        "freeze_calibration": bool(getattr(args, "freeze_calibration", False)),
     }
     token = json.dumps(fingerprint, sort_keys=True, default=str)
     return hashlib.sha1(token.encode("utf-8")).hexdigest()[:10]
@@ -995,7 +1007,7 @@ def _collect_metric_profile(cfg: Dict[str, Any], seeds: Sequence[int]) -> Metric
         # Stage-8 snapshots may freeze thresholds only; don't overwrite sweep noise keys.
         _inject_thresholds(cfg_eval, thresholds, allow_noise_keys=freeze_noise)
     else:
-        cal_seeds = list(range(max(6, len(seeds))))
+        cal_seeds = disjoint_calibration_seeds(seeds, max(6, len(seeds)))
         thresholds = calibrate_thresholds_cached(cfg_eval, cal_seeds)
         _inject_thresholds(cfg_eval, thresholds)
     results: List[Dict[str, Any]] = []
@@ -1180,7 +1192,15 @@ def _save_csv_atomic(df: pd.DataFrame, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".tmp")
     df.to_csv(tmp, index=False)
-    os.replace(tmp, dest)
+    # On Windows another reader can briefly prevent the atomic rename.
+    for attempt in range(4):
+        try:
+            os.replace(tmp, dest)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32) or attempt == 3:
+                raise
+            time.sleep(0.05 * 2**attempt)
 
 
 def _save_json_atomic(payload: Dict[str, Any], dest: Path) -> None:
@@ -1219,21 +1239,16 @@ def _append_row_atomic(
 
     if not df.empty and "use_ctrl" in df.columns:
         df = df[df["use_ctrl"].notna()]
-    if not df.empty and "run_tag" in df.columns:
-        df = df[df["run_tag"] == run_tag]
-    if not df.empty and distance_um is not None:
-        if "distance_um" in df.columns:
-            dist_series = pd.to_numeric(df["distance_um"], errors="coerce")
-            df = df[dist_series == float(distance_um)]
-        else:
-            df = pd.DataFrame()
+    # Rows of other run tags and anchor distances stay in the table, as they do when points
+    # run in parallel (_merge_temp_rows). Every reader selects the current tag and distance,
+    # and the duplicate keys of every sweep contain both.
+    if not df.empty and distance_um is not None and "distance_um" not in df.columns:
+        df = pd.DataFrame()
 
     df = pd.concat([df, pd.DataFrame([row])], ignore_index=True)
     if not df.empty:
         df = df.drop_duplicates(subset=list(subset), keep="last")
-    tmp = dest.with_suffix(dest.suffix + ".tmp")
-    df.to_csv(tmp, index=False)
-    os.replace(tmp, dest)
+    _save_csv_atomic(df, dest)
 
 
 def _load_existing_rows(
@@ -1869,6 +1884,9 @@ def _resolve_anchor_nm(
                 if not (math.isfinite(cached_val) and cached_val > 0):
                     cached = None
                 if cached is not None:
+                    # Anchors from LoD searches calibrated on overlapping seed IDs are not reused.
+                    if cached_payload.get("calibration_seed_scheme") != CALIBRATION_SEED_SCHEME:
+                        cached = None
                     if "anchor_ctrl" in cached_payload and bool(cached_payload["anchor_ctrl"]) != bool(anchor_ctrl):
                         cached = None
                     if "detector_mode" in cached_payload and cached_payload["detector_mode"] != detector_mode:
@@ -1916,6 +1934,7 @@ def _resolve_anchor_nm(
                     "detector_mode": detector_mode,
                     "decision_window_policy": policy_current,
                     "decision_window_fraction": float(fraction_current),
+                    "calibration_seed_scheme": CALIBRATION_SEED_SCHEME,
                 }
                 _save_json_atomic(payload, cache_path)
             else:
@@ -2766,7 +2785,7 @@ def run_sensitivity_T(
     if not df.empty:
         df = df.drop_duplicates(subset=subset_keys)
     _save_csv_atomic(df, out_csv)
-    _plot_param(df, "T_K", out_fig, "Temperature (K)", metric, prefer="q")
+    _plot_param(_filter_cached_df(df, run_tag, anchor_distance), "T_K", out_fig, "Temperature (K)", metric, prefer="q")
 
     df_delta = _build_ctrl_delta_df(_filter_cached_df(df, run_tag, anchor_distance), ["T_K"], snr_prefer="q")
     if not df_delta.empty:
@@ -2901,7 +2920,7 @@ def run_sensitivity_D(
     if not df.empty:
         df = df.drop_duplicates(subset=subset_keys)
     _save_csv_atomic(df, out_csv)
-    _plot_param(df, "D_scale", out_fig, "Diffusion scale (x)", metric, prefer="q")
+    _plot_param(_filter_cached_df(df, run_tag, anchor_distance), "D_scale", out_fig, "Diffusion scale (x)", metric, prefer="q")
 
     df_delta = _build_ctrl_delta_df(_filter_cached_df(df, run_tag, anchor_distance), ["D_scale"], snr_prefer="q")
     if not df_delta.empty:
@@ -3051,8 +3070,9 @@ def run_sensitivity_binding(
         df = df.drop_duplicates(subset=subset_keys)
     _save_csv_atomic(df, out_csv)
 
-    for s_on in sorted(df["kon_scale"].unique()):
-        df_on = df[df["kon_scale"] == s_on].sort_values("koff_scale")
+    df_plot = _filter_cached_df(df, run_tag, anchor_distance)
+    for s_on in sorted(df_plot["kon_scale"].unique()) if "kon_scale" in df_plot.columns else []:
+        df_on = df_plot[df_plot["kon_scale"] == s_on].sort_values("koff_scale")
         suffix_val = str(s_on).replace(".", "p")
         fig_path = fig_base / f"fig_sensitivity_binding_kon{suffix_val}{suffix}.png"
         _plot_param(df_on, "koff_scale", fig_path, f"koff scale (kon x {s_on:g})", metric, prefer="q")
@@ -3275,7 +3295,7 @@ def run_sensitivity_device(
         df = df.drop_duplicates(subset=subset_keys)
     progress.close()
     _save_csv_atomic(df, out_csv)
-    _plot_device_curves(df, out_fig, metric)
+    _plot_device_curves(_filter_cached_df(df, run_tag, anchor_distance), out_fig, metric)
 
     df_delta = _build_ctrl_delta_df(
         _filter_cached_df(df, run_tag, anchor_distance),
@@ -3422,7 +3442,7 @@ def run_sensitivity_correlation(
         df = df.drop_duplicates(subset=subset_keys)
     progress.close()
     _save_csv_atomic(df, out_csv)
-    _plot_correlation_curves(df, out_fig, metric)
+    _plot_correlation_curves(_filter_cached_df(df, run_tag, anchor_distance), out_fig, metric)
 
     df_delta = _build_ctrl_delta_df(
         _filter_cached_df(df, run_tag, anchor_distance),

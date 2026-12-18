@@ -615,11 +615,12 @@ def test_transport_prefers_nested_pipeline_burst_shape() -> None:
     assert transport._resolve_burst_shape(cfg) == "gamma"
 
 
-def test_gamma_fallback_integration_is_scalar_safe(monkeypatch) -> None:
+def test_gamma_integration_failure_is_not_replaced_by_a_fallback(monkeypatch) -> None:
     def _raise_quad(*_args, **_kwargs):
-        raise RuntimeError("force trapezoid fallback")
+        raise RuntimeError("quadrature failed")
 
-    monkeypatch.setattr(transport.integrate, "quad", _raise_quad)
+    transport._clear_gamma_release_cache()
+    monkeypatch.setattr(transport, "_gamma_release_integrals", _raise_quad)
     cfg = {
         "alpha": 0.2,
         "clearance_rate": 0.0,
@@ -635,16 +636,14 @@ def test_gamma_fallback_integration_is_scalar_safe(monkeypatch) -> None:
         },
     }
 
-    conc = transport.finite_burst_concentration(
-        100.0,
-        1e-6,
-        np.array([0.0, 1e-4, 2e-4], dtype=float),
-        cfg,
-        "DA",
-    )
-
-    assert conc.shape == (3,)
-    assert np.all(np.isfinite(conc))
+    with pytest.raises(RuntimeError, match="quadrature failed"):
+        transport.finite_burst_concentration(
+            100.0,
+            1e-6,
+            np.array([0.0, 1e-4, 2e-4], dtype=float),
+            cfg,
+            "DA",
+        )
 
 
 def test_csk_leakage_fraction_is_bounded_at_runtime() -> None:

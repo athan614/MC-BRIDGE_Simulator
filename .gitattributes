@@ -1,5 +1,5 @@
 # Normalize text files for reproducible cross-platform checkouts.
-* text=auto
+* text=auto eol=lf
 
 *.py text eol=lf
 *.md text eol=lf

@@ -5,13 +5,60 @@ coulombs. Polarity is never discarded: accumulation and depletion devices are
 handled through calibrated orientation or the sign of ``q_eff``.
 """
 
+import math
+
 import numpy as np
 from typing import Dict, Any, Tuple, List, Optional, Union
 from scipy.special import erfc # type: ignore[import]
 from scipy.stats import norm # type: ignore[import]
 
 
-def integrate_current(i_t: np.ndarray, dt: float, win_s: float, anchor: str = "start") -> float:
+def _window_sample_count(win_s: float, dt: float) -> int:
+    """Return the number of ``dt`` samples in a window of ``win_s`` seconds.
+
+    A quotient within floating-point tolerance of an integer counts as that
+    integer: ``n * dt / dt`` can evaluate just below ``n`` (for example
+    ``n = 29`` at ``dt = 0.01``), and truncation would drop the last sample.
+    Other quotients are truncated.
+    """
+    samples = float(win_s) / float(dt)
+    rounded = round(samples)
+    if abs(samples - rounded) <= max(1e-9, 1e-12 * max(abs(samples), 1.0)):
+        return int(rounded)
+    return int(samples)
+
+
+def _offset_start_samples(start_s: Any, dt: float, name: str) -> int:
+    """Return the first sample of an ``offset`` decision window.
+
+    The engine refuses a missing start and a start that is not on the ``dt``
+    grid; the direct helpers apply the same rules instead of rounding.
+    """
+    if start_s is None:
+        raise ValueError(f"{name} is required when the decision window anchor is 'offset'.")
+    try:
+        start = float(start_s)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} (the start of the offset window) must be a finite non-negative number.") from exc
+    if not math.isfinite(start) or start < 0.0:
+        raise ValueError(f"{name} (the start of the offset window) must be a finite non-negative number.")
+    samples = start / float(dt)
+    rounded = round(samples)
+    if abs(samples - rounded) > max(1e-9, 1e-12 * max(abs(samples), 1.0)):
+        raise ValueError(
+            f"{name} (the start of the offset window, {start:.12g} s) must be an integer multiple of dt "
+            f"({float(dt):.12g} s)."
+        )
+    return int(rounded)
+
+
+def integrate_current(
+    i_t: np.ndarray,
+    dt: float,
+    win_s: float,
+    anchor: str = "start",
+    start_s: Optional[float] = None,
+) -> float:
     """
     Integrate current over decision window to get charge.
     
@@ -25,19 +72,31 @@ def integrate_current(i_t: np.ndarray, dt: float, win_s: float, anchor: str = "s
         Integration window [s]
         
     anchor : str, optional
-        'start' to integrate from the beginning, 'tail'/'end' for the most recent samples.
+        'start' to integrate from the beginning, 'tail'/'end' for the most recent samples,
+        'offset' to integrate ``win_s`` beginning ``start_s`` after the first sample.
+    start_s : float, optional
+        Window start [s] after the first sample; required by the 'offset'
+        anchor, where it must be an integer multiple of ``dt``, and unused by
+        the others.
 
     Returns
     -------
     float
         Integrated charge [C]
     """
-    n_int = min(int(win_s / dt), len(i_t))
+    n_int = min(_window_sample_count(win_s, dt), len(i_t))
     if n_int <= 0:
         return 0.0
-    anchor_norm = str(anchor).lower()
+    anchor_norm = str(anchor).strip().lower()
     if anchor_norm in ("tail", "end"):
         start = max(len(i_t) - n_int, 0)
+        slice_view = i_t[start:start + n_int]
+    elif anchor_norm == "offset":
+        if start_s is None:
+            raise ValueError("The 'offset' decision window needs a start: pass start_s.")
+        start = _offset_start_samples(start_s, dt, "start_s")
+        if start < 0 or start + n_int > len(i_t):
+            raise ValueError("Offset decision window lies outside the current trace.")
         slice_view = i_t[start:start + n_int]
     else:
         slice_view = i_t[:n_int]
@@ -66,7 +125,7 @@ def detect_mosk(
 
     win = float(detection_cfg.get('decision_window_s', pipeline_cfg.get('symbol_period_s', 0.0)))
     dt = float(sim_cfg.get('dt_s', 1.0))
-    anchor = str(detection_cfg.get('decision_window_anchor', 'start')).lower()
+    anchor = str(detection_cfg.get('decision_window_anchor', 'start')).strip().lower()
     tail_mode = anchor in ('tail', 'end')
 
     detector_mode = detector_mode or str(pipeline_cfg.get('detector_mode', 'zscore')).lower()
@@ -87,11 +146,17 @@ def detect_mosk(
         i_da_use = i_da
         i_sero_use = i_sero
 
-    n_int = min(int(win / dt), len(i_da_use))
+    n_int = min(_window_sample_count(win, dt), len(i_da_use))
     if n_int <= 0:
         return 1
 
     start = max(len(i_da_use) - n_int, 0) if tail_mode else 0
+    if anchor == 'offset':
+        start = _offset_start_samples(
+            detection_cfg.get('decision_window_start_s'), dt, 'detection.decision_window_start_s'
+        )
+        if start < 0 or start + n_int > len(i_da_use):
+            raise ValueError("Offset decision window lies outside the current trace.")
     end = start + n_int
     slice_da = i_da_use[start:end]
     slice_sero = i_sero_use[start:end]
@@ -251,12 +316,17 @@ def detect_csk_binary(i_ch: np.ndarray,
     """
     win = float(cfg['detection']['decision_window_s'])
     dt = float(cfg['sim']['dt_s'])
-    anchor = str(cfg['detection'].get('decision_window_anchor', 'start')).lower()
+    anchor = str(cfg['detection'].get('decision_window_anchor', 'start')).strip().lower()
     win_eff = max(win, dt)
     
     i_diff = i_ch - i_ctrl
 
-    q_avg = integrate_current(i_diff, dt, win_eff, anchor=anchor) / win_eff
+    if anchor == 'offset':
+        start_s = cfg['detection'].get('decision_window_start_s')
+        _offset_start_samples(start_s, dt, 'detection.decision_window_start_s')
+        q_avg = integrate_current(i_diff, dt, win_eff, anchor=anchor, start_s=start_s) / win_eff
+    else:
+        q_avg = integrate_current(i_diff, dt, win_eff, anchor=anchor) / win_eff
 
     # The legacy direct API assumes depletion-mode ordering; calibrated pipeline
     # detection stores its orientation explicitly.
@@ -290,13 +360,18 @@ def detect_csk_mary(i_ch: np.ndarray,
     """
     win = float(cfg['detection']['decision_window_s'])
     dt = float(cfg['sim']['dt_s'])
-    anchor = str(cfg['detection'].get('decision_window_anchor', 'start')).lower()
+    anchor = str(cfg['detection'].get('decision_window_anchor', 'start')).strip().lower()
     win_eff = max(win, dt)
     
     i_diff = i_ch - i_ctrl
 
     # Retain the sign: a depletion-mode response becomes more negative at higher levels.
-    q_avg = integrate_current(i_diff, dt, win_eff, anchor=anchor) / win_eff
+    if anchor == 'offset':
+        start_s = cfg['detection'].get('decision_window_start_s')
+        _offset_start_samples(start_s, dt, 'detection.decision_window_start_s')
+        q_avg = integrate_current(i_diff, dt, win_eff, anchor=anchor, start_s=start_s) / win_eff
+    else:
+        q_avg = integrate_current(i_diff, dt, win_eff, anchor=anchor) / win_eff
 
     symbol = 0
     for threshold in thresholds:

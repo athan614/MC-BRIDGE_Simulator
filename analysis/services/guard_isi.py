@@ -20,6 +20,11 @@ import numpy as np
 import pandas as pd
 
 from analysis.services import stage_results
+from analysis.services.calibration import (
+    CALIBRATION_SEED_SCHEME,
+    calibration_seeds_for_evaluation,
+    warn_calibration_failure,
+)
 from src.mc_channel.transport import TRANSPORT_MODEL_VERSION
 from src.mc_receiver.noise import ELECTRICAL_NOISE_MODEL_VERSION
 from src.pipeline import RNG_STREAM_SCHEMA_VERSION
@@ -488,6 +493,10 @@ def write_hybrid_isi_distance_grid(
         grid_seed_cap = 3
     grid_seed_cap = max(grid_seed_cap, 1)
     seed_subset = [int(s) for s in seeds[:grid_seed_cap]]
+    # Thresholds are fitted on as many seed IDs as the grid evaluates, none of
+    # which is an evaluation seed (calibration and evaluation records with the
+    # same seed ID share their noise).
+    cal_seeds = calibration_seeds_for_evaluation(seed_subset, max(len(seed_subset), 1))
 
     def _grid_key(distance: float, guard: float, ctrl_flag: bool) -> Tuple[float, float, bool]:
         return (round(float(distance), 6), round(float(guard), 4), bool(ctrl_flag))
@@ -515,6 +524,8 @@ def write_hybrid_isi_distance_grid(
             "guard_grid": [float(g) for g in guard_grid],
             "use_ctrl": use_ctrl,
             "seed_subset": seed_subset,
+            "calibration_seed_scheme": CALIBRATION_SEED_SCHEME,
+            "calibration_seeds": cal_seeds,
             "sequence_length": grid_sequence_length,
             "cfg": cfg_subset,
         }
@@ -553,6 +564,7 @@ def write_hybrid_isi_distance_grid(
             th = calibrate_thresholds_cached(cfg, cal_seeds)
             _apply_thresholds_into_cfg(cfg, th)
         except Exception as exc:
+            warn_calibration_failure("Hybrid guard/ISI grid", cfg, exc)
             return False, f"calibration error: {exc}"
 
         pipe = cfg.get('pipeline', {})
@@ -576,7 +588,9 @@ def write_hybrid_isi_distance_grid(
             pipe["hybrid_threshold_sero_increasing"] = bool(q_eff_sero >= 0.0)
         return True, ""
 
-    meta_path = branch_csv.with_suffix(branch_csv.suffix + ".meta.json")
+    # The resume record has a file of its own: the CSV writer keeps its metadata
+    # sidecar at <csv>.meta.json and replaces it on every write of the branch.
+    meta_path = branch_csv.with_name(f"{branch_csv.stem}.resume.json")
     fingerprint = _grid_fingerprint()
     meta_payload = {
         "version": "v3_continuous_sequence_noise",
@@ -588,6 +602,8 @@ def write_hybrid_isi_distance_grid(
         "distances_um": [float(d) for d in distances_um],
         "guard_grid": [float(g) for g in guard_grid],
         "seed_subset": seed_subset,
+        "calibration_seed_scheme": CALIBRATION_SEED_SCHEME,
+        "calibration_seeds": cal_seeds,
         "sequence_length": grid_sequence_length,
         "timestamp": time.time(),
     }
@@ -698,7 +714,6 @@ def write_hybrid_isi_distance_grid(
             cfg_point['collect_isi_metrics'] = True
             _apply_sweep_param(cfg_point, 'pipeline.guard_factor', g)
 
-            cal_seeds = seed_subset if seed_subset else [0]
             cal_ok, cal_err = _ensure_hybrid_thresholds(cfg_point, cal_seeds)
             if not cal_ok:
                 print(f"⚠️  Hybrid grid: calibration failed at d={d:.0f}um g={g:.2f} ({cal_err}); skipping.")

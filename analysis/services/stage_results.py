@@ -7,7 +7,9 @@ dedupe key here rather than writing ad hoc result files.
 
 from __future__ import annotations
 
+import io
 import json
+import logging
 import math
 import os
 import threading
@@ -22,6 +24,7 @@ from src.mc_channel.transport import TRANSPORT_MODEL_VERSION
 from src.mc_receiver.noise import ELECTRICAL_NOISE_MODEL_VERSION
 from src.pipeline import RNG_STREAM_SCHEMA_VERSION
 
+logger = logging.getLogger(__name__)
 
 NUMERICAL_MODEL_VERSION_COLUMNS: Dict[str, str] = {
     "transport_model_version": TRANSPORT_MODEL_VERSION,
@@ -571,6 +574,196 @@ def dedupe_guard_frontier_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     return df.dropna(subset=keys).drop_duplicates(subset=keys, keep="last").sort_values(keys)
 
 
+SWEEP_BASE_CONFIG_HASH_COLUMN = "sweep_base_config_hash"
+
+# Tables in which all rows of one CTRL state form one curve of one sweep, so that
+# rows of another configuration must not stand beside them.
+SINGLE_CONFIGURATION_STAGES = frozenset({"ser"})
+
+
+def stage_for_csv(csv_path: Path) -> Optional[str]:
+    """Return the stage key of a canonical or branch table from its file name."""
+    name = csv_path.name
+    for stage, template in STAGE_CSV_BASENAMES.items():
+        prefix = template.split("{", 1)[0]
+        if name.startswith(prefix):
+            return stage
+    return None
+
+
+def _config_hashes(df: pd.DataFrame) -> pd.Series:
+    if SWEEP_BASE_CONFIG_HASH_COLUMN not in df.columns:
+        return pd.Series("", index=df.index, dtype=object)
+    return df[SWEEP_BASE_CONFIG_HASH_COLUMN].map(lambda value: "" if pd.isna(value) else str(value).strip())
+
+
+def _single_config_hash(frames: Iterable[pd.DataFrame]) -> Optional[str]:
+    """Return the configuration hash shared by every row of ``frames``, if there is one."""
+    hashes: Set[str] = set()
+    for frame in frames:
+        if frame is not None and not frame.empty:
+            hashes.update(_config_hashes(frame))
+    hashes.discard("")
+    return next(iter(hashes)) if len(hashes) == 1 else None
+
+
+# Rows that a single-configuration table no longer keeps are moved to a table of
+# the same name in this subfolder of the data folder. The patterns that find the
+# tables (results/data/ser_vs_nm*.csv) do not descend into it.
+SUPERSEDED_DIR_NAME = "superseded"
+
+WriteUnlocked = Callable[[Path, pd.DataFrame, Sequence[int]], None]
+WithLock = Callable[[Path, Callable[[], None]], None]
+
+
+class SupersededRowsArchiveError(RuntimeError):
+    """Rows that a table drops could not be copied to its archive; the table is left as it was."""
+
+
+def superseded_archive_path(table_csv: Path) -> Path:
+    """Return the archive that keeps the rows ``table_csv`` drops."""
+    return table_csv.parent / SUPERSEDED_DIR_NAME / table_csv.name
+
+
+def _csv_text_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """Return ``df`` as the text a CSV file of it holds, one string per cell."""
+    buffer = io.StringIO()
+    df.to_csv(buffer, index=False)
+    buffer.seek(0)
+    return pd.read_csv(buffer, dtype=str, keep_default_na=False)
+
+
+def archive_superseded_rows(
+    table_csv: Path,
+    rows: pd.DataFrame,
+    *,
+    with_lock: Optional[WithLock] = None,
+    write_unlocked: Optional[WriteUnlocked] = None,
+) -> Path:
+    """Append ``rows`` to the archive of ``table_csv`` and return the archive path.
+
+    Earlier archived rows are kept, the columns are the union of both, and a row
+    that is already archived with the same text in every column is not added
+    again. The archive is read, extended and written under its own lock with the
+    atomic writer of the tables. Any failure raises SupersededRowsArchiveError.
+    """
+    archive = superseded_archive_path(table_csv)
+    lock = with_lock or _with_file_lock
+    write = write_unlocked or _write_prepared_csv_unlocked
+
+    def _append() -> None:
+        new_rows = _csv_text_frame(rows)
+        if archive.exists():
+            existing = pd.read_csv(archive, dtype=str, keep_default_na=False)
+        else:
+            existing = pd.DataFrame(dtype=str)
+        columns = list(existing.columns) + [column for column in new_rows.columns if column not in existing.columns]
+        combined = pd.concat([existing, new_rows], ignore_index=True).reindex(columns=columns).fillna("")
+        combined = combined.drop_duplicates(keep="first").reset_index(drop=True)
+        write(archive, combined, _resolve_stage_ids(archive))
+
+    try:
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        lock(archive, _append)
+    except Exception as exc:
+        raise SupersededRowsArchiveError(
+            f"could not copy {len(rows)} row(s) of {table_csv.name} computed with another configuration "
+            f"to {archive} ({type(exc).__name__}: {exc}); {table_csv.name} was not changed."
+        ) from exc
+    return archive
+
+
+def _warn_rows_moved(label: str, moved_hashes: pd.Series, reference_hash: str, archive: Path) -> None:
+    counts = moved_hashes.replace("", "<none recorded>").value_counts()
+    details = ", ".join(f"{int(count)} row(s) of {value}" for value, count in counts.items())
+    logger.warning(
+        "%s: moved %d row(s) computed with another configuration (%s) to %s; the table keeps "
+        "only rows of configuration %s (column %s).",
+        label,
+        int(len(moved_hashes)),
+        details,
+        archive,
+        reference_hash,
+        SWEEP_BASE_CONFIG_HASH_COLUMN,
+    )
+
+
+def drop_rows_of_other_configurations(
+    df: pd.DataFrame,
+    reference_hash: Optional[str],
+    *,
+    table_csv: Path,
+    with_lock: Optional[WithLock] = None,
+    write_unlocked: Optional[WriteUnlocked] = None,
+) -> pd.DataFrame:
+    """Keep only rows computed with the configuration ``reference_hash``.
+
+    Rows of another configuration, and rows that record none, are first copied to
+    the archive of ``table_csv`` (superseded_archive_path) and then left out, with
+    a warning that names the archive and counts the rows per configuration hash.
+    """
+    if df.empty or not reference_hash:
+        return df
+    hashes = _config_hashes(df)
+    keep = hashes == reference_hash
+    if bool(keep.all()):
+        return df
+    archive = archive_superseded_rows(table_csv, df[~keep], with_lock=with_lock, write_unlocked=write_unlocked)
+    _warn_rows_moved(table_csv.name, hashes[~keep], reference_hash, archive)
+    return df[keep]
+
+
+def _ctrl_states(df: pd.DataFrame) -> pd.Series:
+    if "use_ctrl" not in df.columns:
+        return pd.Series([None] * len(df), index=df.index, dtype=object)
+    return df["use_ctrl"].map(lambda value: _row_use_ctrl({"use_ctrl": value}))
+
+
+def drop_canonical_rows_of_other_configurations(
+    combined: pd.DataFrame,
+    branch_frames: Sequence[pd.DataFrame],
+    *,
+    table_csv: Path,
+    with_lock: Optional[WithLock] = None,
+    write_unlocked: Optional[WriteUnlocked] = None,
+) -> pd.DataFrame:
+    """Within each CTRL state, keep the rows of the configuration its branch files hold.
+
+    The branch files are written by the runs themselves; the canonical table may
+    still hold rows of earlier runs. A CTRL state whose branch rows carry no single
+    configuration hash is left as it is. The rows left out are first copied to the
+    archive of ``table_csv`` in one step.
+    """
+    branch_frames = [frame for frame in branch_frames if frame is not None and not frame.empty]
+    if combined.empty or not branch_frames:
+        return combined
+    branch_rows = pd.concat(branch_frames, ignore_index=True)
+    branch_states = _ctrl_states(branch_rows)
+    states = _ctrl_states(combined)
+    keep = pd.Series(True, index=combined.index)
+    moved: List[Tuple[str, pd.Series, str]] = []
+    for state in dict.fromkeys(branch_states.tolist()):
+        reference = _single_config_hash([branch_rows[branch_states.map(lambda value: value == state)]])
+        if reference is None:
+            continue
+        group_rows = combined[states.map(lambda value: value == state)]
+        if group_rows.empty:
+            continue
+        hashes = _config_hashes(group_rows)
+        other = hashes != reference
+        if not bool(other.any()):
+            continue
+        keep.loc[group_rows.index[other.to_numpy()]] = False
+        label = table_csv.name if state is None else f"{table_csv.name} (use_ctrl={state})"
+        moved.append((label, hashes[other], reference))
+    if not moved:
+        return combined
+    archive = archive_superseded_rows(table_csv, combined[~keep], with_lock=with_lock, write_unlocked=write_unlocked)
+    for label, moved_hashes, reference in moved:
+        _warn_rows_moved(label, moved_hashes, reference, archive)
+    return combined[keep]
+
+
 def _row_use_ctrl(row: Dict[str, Any], default: Optional[bool] = None) -> Optional[bool]:
     if "use_ctrl" in row:
         value = row["use_ctrl"]
@@ -790,18 +983,29 @@ def update_branch_csv(
     dedupe_fn: Callable[[pd.DataFrame], pd.DataFrame],
     existing_df: Optional[pd.DataFrame] = None,
 ) -> pd.DataFrame:
-    """Merge new frames into one ablation branch using stage-specific row quality."""
+    """Merge new frames into one ablation branch using stage-specific row quality.
+
+    For a single-configuration table, existing rows of another configuration than
+    the new rows are moved to the table's archive (superseded_archive_path) with a
+    warning before the new rows are merged in, also where a new row replaces one
+    at the same point.
+    """
     flush_staged_rows(branch_csv)
+    new_frames = [frame for frame in new_frames if frame is not None and not frame.empty]
     accumulator = _StageBranchAccumulator(stage, default_use_ctrl=use_ctrl)
-    if existing_df is not None and not existing_df.empty:
-        accumulator.add_dataframe(existing_df)
-    elif branch_csv.exists():
+    existing = existing_df if existing_df is not None and not existing_df.empty else None
+    if existing is None and branch_csv.exists():
         loaded = _load_stage_csv(stage, branch_csv, dedupe_fn, use_ctrl=use_ctrl)
         if not loaded.empty:
-            accumulator.add_dataframe(loaded)
+            existing = loaded
+    if existing is not None:
+        if stage in SINGLE_CONFIGURATION_STAGES:
+            existing = drop_rows_of_other_configurations(
+                existing, _single_config_hash(new_frames), table_csv=branch_csv
+            )
+        accumulator.add_dataframe(existing)
     for frame in new_frames:
-        if frame is not None and not frame.empty:
-            accumulator.add_dataframe(frame)
+        accumulator.add_dataframe(frame)
     combined = accumulator.finalize(dedupe_fn)
     if not combined.empty:
         atomic_write_csv(branch_csv, combined, stage_ids=STAGE_IDS_BY_KEY.get(stage))
@@ -849,18 +1053,33 @@ def ensure_ablation_branch(
 
 
 def merge_branch_csv(canonical_csv: Path, branch_paths: List[Path], dedupe_fn: Callable[[pd.DataFrame], pd.DataFrame]) -> None:
-    """Merge compatible branch files into the canonical stage CSV."""
+    """Merge compatible branch files into the canonical stage CSV.
+
+    For a single-configuration table, the canonical rows of each CTRL state keep
+    only the configuration that the branch files hold for that state; the other
+    rows are moved to the table's archive (superseded_archive_path) before the
+    branch rows are merged in.
+    """
     for path in branch_paths + [canonical_csv]:
         flush_staged_rows(path)
-    frames: List[pd.DataFrame] = []
+    canonical_frame = pd.DataFrame()
+    branch_frames: List[pd.DataFrame] = []
     for path in [canonical_csv] + branch_paths:
         if path.exists():
             try:
                 frame = _filter_transport_model_dataframe(pd.read_csv(path))
                 if not frame.empty:
-                    frames.append(frame)
+                    if path == canonical_csv:
+                        canonical_frame = frame
+                    else:
+                        branch_frames.append(frame)
             except Exception as exc:
                 print(f"⚠️  Warning: could not read {path.name} during merge ({exc})")
+    if not canonical_frame.empty and stage_for_csv(canonical_csv) in SINGLE_CONFIGURATION_STAGES:
+        canonical_frame = drop_canonical_rows_of_other_configurations(
+            canonical_frame, branch_frames, table_csv=canonical_csv
+        )
+    frames = [frame for frame in [canonical_frame] + branch_frames if not frame.empty]
     if not frames:
         return
     combined = pd.concat(frames, ignore_index=True)

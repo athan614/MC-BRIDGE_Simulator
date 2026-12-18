@@ -39,6 +39,9 @@ neurotransmitters:
 
 # -------- OECT transduction interpretation --------
 transduction:
+  # legacy_divide_lambda (also used when the key is missing) divides each q_eff_e by its
+  # tortuosity lambda: static gain gm * (q_eff_e / lambda) * e / C_tot. For a gain written
+  # as gm * q_eff_e * e / C_tot (q_eff_e already includes tissue effects), use lumped.
   q_eff_tortuosity_policy: legacy_divide_lambda  # legacy_divide_lambda | lumped
 
 # -------- Passive receiver geometry --------
@@ -46,12 +49,13 @@ transport:
   observer_model: point             # point | square_area_average
   gate_side_um: 200                 # Square side length, used only by square_area_average
   observer_quadrature_order: 24     # Tensor-product Gauss-Legendre order per axis
+  # boundary: free_space            # free_space | reflecting_plane (impermeable gate plane; doubles gate-plane concentration; all stages)
 
 # -------- Release profile --------
 T_release_ms: 10
 burst_shape: "rect"             # "rect" | "gamma"
-gamma_shape_k: 2.0              # used only if burst_shape == "gamma"
-gamma_scale_theta: 5e-3         # s
+gamma_shape_k: 2.0              # used only if burst_shape == "gamma"; any positive shape, also below 1
+gamma_scale_theta: 5e-3         # s; used only if burst_shape == "gamma"
 
 # -------- Binding layer --------
 N_apt: 2e8                      # CORRECTED: Consistent with literature (was 4e8)
@@ -79,7 +83,7 @@ noise:
   model: continuous_sequence     # One electrical-noise record spans the complete symbol sequence.
   sample_rate_Hz: 200            # Electrical grid, independent of the molecular transport time step.
   low_frequency_cutoff_Hz: 1.0e-3  # Fixed PSD plateau corner for flicker and drift.
-  max_electrical_sequence_samples: 20000000
+  max_electrical_sequence_samples: 20000000  # limit of symbol_period_s x sample_rate_Hz x symbols per record; the engine refuses longer records, and sweeps skip such points with a warning
   rho_corr: 0.9                 # Pre-CTRL equicorrelation for OECT triplet noise; must match rho_correlated when both are set.
   rho_correlated: 0.9           # Backward-compatible alias for rho_corr.
   rho_signal_ctrl: 0.9          # Fixed/scenario Corr(signal, CTRL) for baseline common-mode rejection.
@@ -119,7 +123,7 @@ detection:
   # threshold_nA:                 # only used for CSK (2-level) or CTRL threshold tests
     # DA: 0.75e-9
     # SERO: 0.60e-9
-  sequence_length: 1000         # symbols per Monte-Carlo run
+  sequence_length: 1000         # not read; see pipeline.sequence_length
   # monte_carlo_trials: 10000
   snr_dB_range: [-10, 20]       # analytic BER curves
   #mu0_da: 2.442e-05            # Mean charge for DA class
@@ -127,27 +131,31 @@ detection:
   show_progress: true          # Show progress bars
   decision_window_policy: fraction_of_ts
   decision_window_fraction: 0.6  # tail integration fraction (tune per study)
-  decision_window_anchor: tail   # explicit tail anchoring for downstream helpers
+  decision_window_anchor: tail   # start | tail (alias end) | offset; fraction_of_ts always uses the tail
+  # decision_window_start_s: 0.0  # with policy fixed and anchor offset: integrate signal and noise over [start, start + decision_window_s]
+  # The offset anchor is for direct engine runs at a fixed symbol period; the packaged analysis stages refuse it.
   # optional: min_decision_samples: 32
 
   # -------- End-to-end pipeline --------
 pipeline:
   symbol_period_s: 60.0         # Extended Ts for low-frequency (OECT regime)
-  lod_nm_max: 1000000            # Maximum Nm for LoD search (was hardcoded 100k)
+  lod_nm_max: 1000000            # Maximum Nm for LoD search (was hardcoded 100k); --lod-max-nm overrides it when given
   min_symbol_period_s: 5.0      # Minimum symbol period (was hardcoded 20s)
   distance_um: 45               # Sensitivity/anchor distance (was 50)
   Nm_per_symbol: 5000          # molecules per burst (warm-start baseline; was 1e7)
-  sequence_length: 1000         # symbols per Monte-Carlo run
-  random_seed: 2025
-  modulation: "Hybrid"            # Options: "MoSK", "CSK", "Hybrid"
-  enable_isi: True              # Master switch for the inter-symbol interference model
+  sequence_length: 1000         # symbols per Monte-Carlo run in direct engine calls and in Stages 08 and 09; the core stages use --sequence-length (default 1000)
+  # warmup_symbols: 0           # leading symbols simulated but excluded from error counts and class statistics
+  # warmup_symbols > 0 is for direct engine runs; the packaged analysis stages refuse it (see analysis.calibration_warmup_symbols).
+  random_seed: 2025             # seed of direct engine calls; the stages derive their seeds from --seed-base
+  modulation: "Hybrid"            # Options: "MoSK", "CSK", "Hybrid"; the core stages use --mode/--modes
+  enable_isi: True              # Master switch for the inter-symbol interference model; mc-bridge uses it unless --enable-isi or --disable-isi is given, mc-bridge-pipeline uses --baseline-isi
   isi_memory: 5                 # Default memory (will be made dynamic in analysis script)
   guard_factor: 0.15             # g in Ts=(1+g)*t95 (relative to t95)
   lod_nm_min: 50                # New flexible lower bound for LoD search
   csk_target_channel: "DA"     # Defines the molecule used for the pure CSK scheme
 
   # level_probs: [0.25, 0.25, 0.25, 0.25]  # For energy-fairness calculations
-  csk_levels: 4                 # Number of concentration levels for CSK and Hybrid modes
+  csk_levels: 4                 # Number of concentration levels for CSK and Hybrid modes; the core stages run CSK with 4
   csk_level_scheme: "uniform"   # Mapping scheme for CSK levels (uniform avoids level-0)
   csk_tail_fraction: 1.0        # Fractional policy now uses entire tail slice
   # Receptor non-specific binding is intentionally not exposed here; current runtime binding assumes
@@ -158,9 +166,13 @@ pipeline:
   csk_leakage_frac: 0.0           # fractional mean leakage on the 'other' channel (0–0.2 typical)
   csk_store_combiner_meta: true   # persist combiner + (σ,ρ) into CSVs
   isi_memory_cap_symbols: 60   # cap the ISI tail
-  detector_mode: "zscore"       # Detector statistic: zscore | raw | whitened
+  detector_mode: "zscore"       # Detector statistic: zscore | raw | whitened; read by direct engine calls and by Stages 08 and 09; the core stages use --detector-mode (default zscore)
 
   # -------- Advanced Optimization Parameters --------
+  # Not read in this section: the analysis layer reads these keys only at the top level of the
+  # configuration, and the stage commands set them from --cal-eps-rel, --cal-patience,
+  # --cal-min-seeds, --cal-min-samples and --min-decision-points (the two _cal_enable_es_* keys
+  # have no option; at the top level they default to true). The values below are the defaults.
   # Adaptive calibration tuning (Issue 1 optimization)
   _cal_eps_rel: 0.01              # 1% convergence threshold
   _cal_patience: 2                # Wait 2 iterations before stopping

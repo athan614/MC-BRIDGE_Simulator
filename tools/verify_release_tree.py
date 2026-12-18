@@ -30,8 +30,8 @@ REQUIRED_PATHS = (
     "SECURITY.md",
     "docs/USER_MANUAL.md",
     *REQUIRED_IMAGE_PATHS,
-    "docs/MC-BRIDGE_User_Manual_v1.0.docx",
-    "docs/MC-BRIDGE_User_Manual_v1.0.pdf",
+    "docs/MC-BRIDGE_User_Manual_v1.1.docx",
+    "docs/MC-BRIDGE_User_Manual_v1.1.pdf",
     "docs/VERSIONING.md",
     "mc_bridge/_version.py",
     "src/pipeline.py",
@@ -165,8 +165,10 @@ VERSION_PATTERN = re.compile(r'^__version__\s*=\s*["\']([^"\']+)["\']\s*$', re.M
 TEXT_SUFFIXES = {
     ".bat",
     ".cff",
+    ".csv",
     ".in",
     ".json",
+    ".m",
     ".md",
     ".mjs",
     ".ps1",
@@ -176,6 +178,10 @@ TEXT_SUFFIXES = {
     ".yaml",
     ".yml",
 }
+# The builder writes these text files with LF endings (CRLF for Windows
+# scripts); source parity is compared in the same canonical form.
+TEXT_FILE_NAMES = {".gitattributes", ".gitignore", "LICENSE", "Makefile"}
+CRLF_SUFFIXES = {".bat", ".ps1"}
 HIGH_CONFIDENCE_SECRET_PATTERNS = (
     re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
@@ -201,6 +207,17 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _canonical_sha256(path: Path) -> str:
+    """Hash a text file with canonical line endings and any other file as it is."""
+    suffix = path.suffix.lower()
+    if suffix not in TEXT_SUFFIXES and path.name not in TEXT_FILE_NAMES:
+        return _sha256(path)
+    data = path.read_bytes().replace(b"\r\n", b"\n")
+    if suffix in CRLF_SUFFIXES:
+        data = data.replace(b"\n", b"\r\n")
+    return hashlib.sha256(data).hexdigest()
 
 
 def _verify_markdown_links(root: Path, path: Path, errors: list[str]) -> None:
@@ -378,7 +395,7 @@ def _verify_source_parity(
                 "Released file has no current source counterpart: "
                 f"{relative.as_posix()}"
             )
-        elif _sha256(source_path) != _sha256(released_path):
+        elif _canonical_sha256(source_path) != _canonical_sha256(released_path):
             errors.append(
                 "Released file is stale relative to source: "
                 f"{relative.as_posix()}"
@@ -399,8 +416,8 @@ def main(argv: list[str] | None = None) -> int:
         if not (root / relative).is_file():
             errors.append(f"Missing required path: {relative}")
 
-    _verify_docx(root, "docs/MC-BRIDGE_User_Manual_v1.0.docx", errors)
-    _verify_pdf(root, "docs/MC-BRIDGE_User_Manual_v1.0.pdf", errors)
+    _verify_docx(root, "docs/MC-BRIDGE_User_Manual_v1.1.docx", errors)
+    _verify_pdf(root, "docs/MC-BRIDGE_User_Manual_v1.1.pdf", errors)
     for relative in REQUIRED_IMAGE_PATHS:
         _verify_png(root, relative, errors)
 

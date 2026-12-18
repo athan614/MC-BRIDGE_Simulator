@@ -7,8 +7,16 @@ re-exports preserve that API while new code should import stage executors or
 
 from __future__ import annotations
 
+if not __package__:  # Run by path: this checkout goes first on the import path.
+    import sys
+    from pathlib import Path
+    _CHECKOUT_ROOT = str(next(p for p in Path(__file__).resolve().parents if (p / "analysis" / "__init__.py").is_file()))
+    if sys.path[:1] != [_CHECKOUT_ROOT]:
+        sys.path.insert(0, _CHECKOUT_ROOT)
+
 from typing import Sequence
 
+from analysis.common.config_validation import ConfigValidationError
 from analysis.common.ui_progress import ProgressManager
 from analysis.core_analysis_backend import (
     CPU_CONFIG as CPU_CONFIG,
@@ -76,7 +84,13 @@ __all__ = [
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Forward legacy CLI invocations to the registered core-stage manager."""
-    return run_core_analysis(argv=argv)
+    try:
+        return run_core_analysis(argv=argv)
+    except ConfigValidationError as exc:
+        # A refused configuration is the user's to correct, not a crash: one line and exit code 2,
+        # as in analysis.run_core_stages. The pipeline runner starts this script for its core stages.
+        print(f"[error] Invalid configuration: {exc}")
+        return 2
 
 
 if __name__ == "__main__":

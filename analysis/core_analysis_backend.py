@@ -14,6 +14,13 @@ cache token before cached artifacts may be reused.
 
 from __future__ import annotations
 
+if not __package__:  # Run by path: this checkout goes first on the import path.
+    import sys
+    from pathlib import Path
+    _CHECKOUT_ROOT = str(next(p for p in Path(__file__).resolve().parents if (p / "analysis" / "__init__.py").is_file()))
+    if sys.path[:1] != [_CHECKOUT_ROOT]:
+        sys.path.insert(0, _CHECKOUT_ROOT)
+
 import sys
 import json
 import argparse
@@ -57,6 +64,7 @@ from src.mc_channel.timing import worst_active_channel_tail_s
 from src.mc_receiver.noise import ELECTRICAL_NOISE_MODEL_VERSION
 from src.pipeline import RNG_STREAM_SCHEMA_VERSION
 
+logger = logging.getLogger(__name__)
 _SYNTHETIC_NOISE_WARNING_SHOWN = False
 
 # Opt-in LoD traces are isolated from normal result artifacts.
@@ -69,7 +77,7 @@ LOD_DEBUG_ENABLED: bool = _env_lod_debug_enabled()
 _LOD_DEBUG_PATH: Optional[Path] = None
 _LOD_DEBUG_LOCK = threading.Lock()
 _RUN_FINAL_STAGE_IDS: Set[int] = {1, 2, 3, 4, 12}
-THRESHOLD_SCHEMA_TAG = "v6_continuous_sequence_noise"
+THRESHOLD_SCHEMA_TAG = "v8_engine_inputs"
 TRANSPORT_CACHE_SEGMENT = f"transport_{TRANSPORT_MODEL_VERSION}"
 NUMERICAL_MODEL_VERSION_COLUMNS: Dict[str, str] = {
     "transport_model_version": TRANSPORT_MODEL_VERSION,
@@ -142,9 +150,10 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
 
-# Add project root to path
+# Run by path: this checkout goes first on the import path.
 project_root = Path(__file__).resolve().parents[1] if (Path(__file__).parent.name == "analysis") else Path(__file__).parent
-sys.path.append(str(project_root))
+if not __package__ and sys.path[:1] != [str(project_root)]:
+    sys.path.insert(0, str(project_root))
 
 # Local modules
 try:
@@ -153,7 +162,9 @@ except ImportError:
     from src.detection import calculate_ml_threshold
 from src.pipeline import run_sequence, calculate_proper_noise_sigma, _resolve_decision_window
 from src.mc_channel.isi_analytic import tail_threshold_isi_memory_symbols
-from src.constants import get_nt_params, q_eff_tortuosity_policy
+from src.mc_receiver.binding import _binding_mode, _resolve_site_count
+from src.mc_receiver.config_utils import deterministic_mode_enabled
+from src.constants import convert_to_numeric, get_nt_params, q_eff_tortuosity_policy
 from src.config_utils import preprocess_config
 
 # Progress UI
@@ -161,7 +172,11 @@ from analysis.common.ui_progress import ProgressManager, progress_events_enabled
 from analysis.common.artifact_health import quarantine_artifact
 from analysis.common.log_utils import configure_unicode_output, setup_tee_logging, tee_logging_active
 from analysis.common.config_runtime import load_processed_config
-from analysis.common.config_validation import validate_launch_config_schema, validate_physical_config
+from analysis.common.config_validation import (
+    reject_engine_warmup_symbols,
+    validate_launch_config_schema,
+    validate_physical_config,
+)
 from analysis.common.maintenance_suite import (
     execute_maintenance_flags,
     AVAILABLE_LIST_CATEGORIES,
@@ -174,6 +189,7 @@ from analysis.services import lod_search as lod_search_service
 from analysis.services import device as device_service
 from analysis.services import guard_isi as guard_service
 from analysis.services import selection
+from analysis.services import stage_results as stage_results_service
 from analysis.services import sweeps as sweep_service
 from analysis.stages.runtime import AnalysisStageContext, close_progress
 from analysis.stages import (
@@ -665,6 +681,29 @@ def _maybe_print_cpu_banner(extreme_enabled: bool) -> None:
     print(f"   • P-core threads: {profile.p_core_threads}, affinity IDs: {list(profile.p_core_cpu_ids)}")
     os.environ[CPU_BANNER_ENV] = "1"
 
+# Public name MC_BRIDGE_KEEP_CPU_AFFINITY; analysis/__init__.py mirrors it to this key.
+KEEP_CPU_AFFINITY_ENV = "MCVD_KEEP_CPU_AFFINITY"
+
+
+def _keep_worker_cpu_affinity(process: Any) -> bool:
+    """Return True when a worker must keep the CPU affinity it started with.
+
+    That is the case when the opt-out variable is set, or when the process was
+    started on a strict subset of the logical CPUs (a job scheduler, taskset or a
+    launcher wrapper chose them); P-core pinning applies only to unrestricted runs.
+    """
+    opt_out = os.environ.get(KEEP_CPU_AFFINITY_ENV, "").strip().lower()
+    if opt_out not in ("", "0", "false", "no", "off"):
+        print(f"🎯 Worker {os.getpid()}: keeping CPU affinity (MC_BRIDGE_KEEP_CPU_AFFINITY is set)")
+        return True
+    inherited = sorted(set(process.cpu_affinity()))
+    logical_cpus = psutil.cpu_count(logical=True) or 0
+    if inherited and logical_cpus and len(inherited) < logical_cpus:
+        print(f"🎯 Worker {os.getpid()}: keeping inherited CPU affinity {inherited}")
+        return True
+    return False
+
+
 def worker_init():
     """Initialize a simulation worker's debug state and optional CPU affinity."""
     global LOD_DEBUG_ENABLED
@@ -680,6 +719,8 @@ def worker_init():
             p_cores = list(profile.p_core_cpu_ids)
             
             if hasattr(process, 'cpu_affinity'):
+                if _keep_worker_cpu_affinity(process):
+                    return
                 process.cpu_affinity(p_cores)
                 pinned_cores = process.cpu_affinity()
                 print(f"🎯 Worker {os.getpid()}: P-core affinity set to {pinned_cores}")
@@ -1036,6 +1077,14 @@ def _transport_cache_token(cfg: Dict[str, Any]) -> str:
         'channel_distances': pipeline_cfg.get('channel_distances', cfg.get('channel_distances')),
         'dt_s': sim_cfg.get('dt_s'),
     }
+    # The engine reads the gamma scale only for the gamma profile (pipeline
+    # value first, then the top level); other profiles keep their token.
+    from src.mc_channel.transport import _resolve_burst_parameter, _resolve_burst_shape
+    try:
+        if _resolve_burst_shape(cfg) == 'gamma':
+            payload['gamma_scale_theta'] = float(_resolve_burst_parameter(cfg, 'gamma_scale_theta'))
+    except Exception as exc:
+        payload['gamma_scale_theta'] = f"unresolved:{type(exc).__name__}"
     return _stable_cache_token(payload)
 
 
@@ -1103,8 +1152,18 @@ def _resolve_calibration_isi_memory_meta(
 
     pipeline_cfg = cfg.get('pipeline', {}) if isinstance(cfg.get('pipeline', {}), dict) else {}
     auto_signature = pipeline_cfg.get('_isi_memory_auto_signature')
+    auto_value = pipeline_cfg.get('_isi_memory_auto_value')
     raw_memory = pipeline_cfg.get('isi_memory_symbols')
-    if raw_memory is not None and auto_signature is None:
+    # As in the engine, a depth that differs from the recorded automatic value
+    # counts as configured even when an automatic signature is present.
+    if raw_memory is not None and (
+        auto_signature is None
+        or (
+            auto_value is not None
+            and _positive_integer_count(raw_memory, "pipeline.isi_memory_symbols")
+            != _positive_integer_count(auto_value, "pipeline._isi_memory_auto_value")
+        )
+    ):
         memory = _positive_integer_count(raw_memory, "pipeline.isi_memory_symbols")
         return f"configured:{memory}", int(memory)
 
@@ -1180,7 +1239,249 @@ def _resolve_calibration_warmup_symbols(cfg: Dict[str, Any], symbols_per_seed: i
     return min(max(warmup, 0), max_warmup)
 
 
-def get_cache_key(cfg: Dict[str, Any]) -> str:
+def _calibration_window_identity(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Resolve the window that calibration runs integrate over, as the engine does."""
+    probe = dict(cfg)
+    for section in ('pipeline', 'detection'):  # the sections the resolution writes to
+        if isinstance(cfg.get(section), dict):
+            probe[section] = deepcopy(cfg[section])
+    Ts = float(probe['pipeline']['symbol_period_s'])
+    dt = float(probe['sim']['dt_s'])
+    window_s = _resolve_calibration_window(probe, Ts)
+    probe.setdefault('detection', {})['decision_window_s'] = float(window_s)
+    _resolve_decision_window(probe, Ts, dt)
+    detection = probe['detection']
+    anchor = str(detection.get('decision_window_anchor', 'start')).strip().lower()
+    if anchor == 'end':
+        anchor = 'tail'
+    identity: Dict[str, Any] = {
+        'samples': int(detection['decision_window_samples']),
+        'anchor': anchor,
+    }
+    if anchor == 'offset':
+        identity['start_samples'] = int(detection['decision_window_start_samples'])
+    return identity
+
+
+_CALIBRATION_EARLY_STOP_KEYS: Tuple[str, ...] = (
+    '_cal_eps_rel',
+    '_cal_patience',
+    '_cal_min_seeds',
+    '_cal_max_seeds',
+    '_cal_min_samples_per_class',
+    '_cal_enable_es_mosk',
+    '_cal_enable_es_hybrid',
+)
+
+
+def _calibration_early_stop_identity(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Resolve the early-stop settings exactly as calibrate_thresholds reads them."""
+    return {
+        'eps_rel': float(cfg.get('_cal_eps_rel', 0.01)),
+        'patience': int(cfg.get('_cal_patience', 2)),
+        'min_seeds': int(cfg.get('_cal_min_seeds', 4)),
+        'max_seeds': int(cfg.get('_cal_max_seeds', 0)),
+        'min_samples_per_class': int(cfg.get('_cal_min_samples_per_class', 50)),
+        'enable_es_mosk': bool(cfg.get('_cal_enable_es_mosk', True)),
+        'enable_es_hybrid': bool(cfg.get('_cal_enable_es_hybrid', True)),
+    }
+
+
+def _calibration_seed_ids(cfg: Dict[str, Any], seeds: Sequence[Any]) -> List[int]:
+    """Return the seed IDs of ``seeds`` that threshold calibration can read.
+
+    The class statistics use the first ``_cal_max_seeds`` IDs (all of them when
+    it is 0) and the CSK correlation probe uses the first three.
+    """
+    seed_list = list(seeds)
+    max_seeds = int(cfg.get('_cal_max_seeds', 0)) or len(seed_list)
+    return [int(seed) for seed in seed_list[:max(max_seeds, 3)]]
+
+
+_NT_IDENTITY_DEFAULTS: Dict[str, Any] = {
+    'D_m2_s': None,
+    'lambda': 1.0,
+    'k_on_M_s': None,
+    'k_off_s': None,
+    'q_eff_e': None,
+    'damkohler': 0.0,
+}
+
+
+def _calibration_engine_inputs(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Resolve, as the engine reads them, the further inputs that change calibrated statistics.
+
+    Covered: the detector statistic (``pipeline.detector_mode``), the CSK
+    receiver (``csk_dual_channel``, the combiner in use, which is
+    ``csk_selected_combiner`` when set, its leakage, ``csk_tail_fraction``),
+    the optional ISI equalizer, the exact operating point (symbol period,
+    distance, molecules per symbol) and channel distances, the transport
+    physics (``alpha`` and ``clearance_rate``, top level or ``sim``), the
+    parameters of every neurotransmitter including CTRL, the OECT gain, channel
+    resistance and resolved DC current, and the settings that change what the
+    threshold file stores besides the thresholds (``_ctrl_auto`` and its
+    limits, ``_rho_cc_floor``, ``pipeline._use_measured_rho``).
+    """
+    from src.constants import resolve_transport_physics
+    from src.mc_receiver.config_utils import resolve_oect_dc_current
+    from src.pipeline import _resolve_channel_distances_m
+
+    def _resolved(resolve: Callable[[], Any], raw: Any) -> Any:
+        try:
+            return resolve()
+        except Exception as exc:
+            return f"unresolved:{type(exc).__name__}:{_stable_cache_token(raw)}"
+
+    pipeline_cfg = cfg.get('pipeline', {}) if isinstance(cfg.get('pipeline', {}), dict) else {}
+    oect_cfg = cfg.get('oect', {}) if isinstance(cfg.get('oect', {}), dict) else {}
+    nts = cfg.get('neurotransmitters', {}) if isinstance(cfg.get('neurotransmitters', {}), dict) else {}
+
+    def _detector_mode() -> str:
+        mode = str(pipeline_cfg.get('detector_mode', 'zscore')).lower()
+        return mode if mode in ('zscore', 'raw', 'whitened') else 'zscore'
+
+    def _combiner() -> Dict[str, Any]:
+        combiner = str(pipeline_cfg.get('csk_selected_combiner', pipeline_cfg.get('csk_combiner', 'zscore')))
+        entry: Dict[str, Any] = {'combiner': combiner}
+        if combiner == 'leakage':
+            entry['leakage_frac'] = float(pipeline_cfg.get('csk_leakage_frac', 0.0))
+        return entry
+
+    def _equalizer() -> Any:
+        if not pipeline_cfg.get('enable_isi_equalizer', False):
+            return False
+        return {
+            'taps': pipeline_cfg.get('isi_equalizer_taps', 3),
+            'alpha': pipeline_cfg.get('isi_equalizer_alpha', 0.1),
+        }
+
+    def _neurotransmitter(name: Any) -> Dict[str, Any]:
+        params = get_nt_params(cfg, name)
+        return {field: params.get(field, default) for field, default in _NT_IDENTITY_DEFAULTS.items()}
+
+    def _oect() -> Dict[str, Any]:
+        gm = float(oect_cfg.get('gm_S', 0.005))
+        current = resolve_oect_dc_current(
+            oect_cfg,
+            gm_S=gm,
+            default_v_g_bias_V=float(oect_cfg.get('V_g_bias_V', -0.2)),
+        )
+        return {
+            'gm_S': gm,
+            'C_tot_F': float(oect_cfg.get('C_tot_F', 5e-8)),
+            'R_ch_Ohm': float(oect_cfg.get('R_ch_Ohm', 100.0)),
+            'I_dc_A': float(current.resolved_A),
+            'I_dc_mode': str(current.mode),
+        }
+
+    def _ctrl_auto() -> Any:
+        if not bool(cfg.get('_ctrl_auto', False)):
+            return False
+        return {
+            'rho_min_abs': float(cfg.get('_ctrl_auto_rho_min_abs', 0.10)),
+            'min_gain_db': float(cfg.get('_ctrl_auto_min_gain_db', 0.0)),
+        }
+
+    return {
+        'detector_mode': _resolved(_detector_mode, pipeline_cfg.get('detector_mode')),
+        'csk_dual_channel': bool(pipeline_cfg.get('csk_dual_channel', True)),
+        'csk_combiner': _resolved(_combiner, {
+            key: pipeline_cfg.get(key) for key in ('csk_selected_combiner', 'csk_combiner', 'csk_leakage_frac')
+        }),
+        'csk_tail_fraction': _resolved(
+            lambda: min(max(float(pipeline_cfg.get('csk_tail_fraction', 1.0)), 0.1), 1.0),
+            pipeline_cfg.get('csk_tail_fraction'),
+        ),
+        'isi_equalizer': _equalizer(),
+        'operating_point': {
+            key: _resolved(lambda key=key: float(convert_to_numeric(pipeline_cfg.get(key))), pipeline_cfg.get(key))
+            for key in ('symbol_period_s', 'distance_um', 'Nm_per_symbol')
+        },
+        'channel_distances_m': _resolved(lambda: _resolve_channel_distances_m(cfg), {
+            'pipeline': pipeline_cfg.get('channel_distances'), 'top': cfg.get('channel_distances'),
+        }),
+        'transport_physics': _resolved(lambda: resolve_transport_physics(cfg), {
+            'alpha': cfg.get('alpha'), 'clearance_rate': cfg.get('clearance_rate'), 'sim': cfg.get('sim'),
+        }),
+        'neurotransmitters': {
+            str(name): _resolved(lambda name=name: _neurotransmitter(name), nts.get(name))
+            for name in sorted(nts, key=str)
+        },
+        'oect': _resolved(_oect, oect_cfg),
+        'ctrl_auto': _resolved(_ctrl_auto, {
+            key: cfg.get(key) for key in ('_ctrl_auto', '_ctrl_auto_rho_min_abs', '_ctrl_auto_min_gain_db')
+        }),
+        'rho_cc_floor': _resolved(lambda: float(cfg.get('_rho_cc_floor', 0.2)), cfg.get('_rho_cc_floor')),
+        'use_measured_rho': bool(pipeline_cfg.get('_use_measured_rho', True)),
+    }
+
+
+def _calibration_identity_token(cfg: Dict[str, Any], seeds: Optional[Sequence[Any]] = None) -> str:
+    """Return a short hash of the resolved inputs that change calibrated statistics.
+
+    The token covers the per-channel site counts, the binding mode, the
+    Damkohler factors, the molecular-noise and deterministic flags, the engine
+    warm-up, the decision window used by calibration runs, the early-stop
+    settings of calibration (``_cal_eps_rel``, ``_cal_patience``,
+    ``_cal_min_seeds``, ``_cal_max_seeds``, ``_cal_min_samples_per_class``,
+    ``_cal_enable_es_mosk``, ``_cal_enable_es_hybrid``), the inputs resolved by
+    ``_calibration_engine_inputs``, and, when ``seeds`` is given, the
+    calibration seed IDs that calibration reads from it.
+    Site counts and the window are resolved with the engine's own functions,
+    so equivalent spellings of one configuration share a token. A value that
+    cannot be resolved enters the token through its raw configuration text.
+    """
+    def _resolved(resolve: Callable[[], Any], raw: Any) -> Any:
+        try:
+            return resolve()
+        except Exception as exc:
+            return f"unresolved:{type(exc).__name__}:{_stable_cache_token(raw)}"
+
+    def _count(value: Any) -> int:
+        number = Decimal(str(value).strip().replace('_', ''))
+        if not number.is_finite() or number != number.to_integral_value():
+            raise ValueError("not an integer")
+        return int(number)
+
+    pipeline_cfg = cfg.get('pipeline', {}) if isinstance(cfg.get('pipeline', {}), dict) else {}
+    binding_cfg = cfg.get('binding', {}) if isinstance(cfg.get('binding', {}), dict) else {}
+    nts = cfg.get('neurotransmitters', {}) if isinstance(cfg.get('neurotransmitters', {}), dict) else {}
+    site_raw = {'N_apt': cfg.get('N_apt'), 'binding': binding_cfg}
+    # The engine gives the CTRL channel sites only through binding.N_sites_ctrl.
+    ctrl_cfg = dict(cfg)
+    ctrl_cfg['N_apt'] = 0
+    warmup_raw = pipeline_cfg.get('warmup_symbols')
+    payload: Dict[str, Any] = {
+        'sites': {
+            'DA': _resolved(lambda: _resolve_site_count(cfg, 'DA'), site_raw),
+            'SERO': _resolved(lambda: _resolve_site_count(cfg, 'SERO'), site_raw),
+            'CTRL': _resolved(lambda: _resolve_site_count(ctrl_cfg, 'CTRL'), site_raw),
+        },
+        'binding_mode': _resolved(lambda: _binding_mode(cfg), binding_cfg.get('mode')),
+        'damkohler': {
+            str(name): _resolved(
+                lambda params=params: float(convert_to_numeric(params.get('damkohler', 0.0))),
+                params.get('damkohler'),
+            )
+            for name, params in sorted(nts.items(), key=lambda item: str(item[0]))
+            if isinstance(params, dict)
+        },
+        'enable_molecular_noise': bool(pipeline_cfg.get('enable_molecular_noise', True)),
+        'deterministic_mode': deterministic_mode_enabled(cfg),
+        'warmup_symbols': 0 if warmup_raw is None else _resolved(lambda: _count(warmup_raw), warmup_raw),
+        'window': _resolved(lambda: _calibration_window_identity(cfg), cfg.get('detection')),
+        # Early-stop settings decide how many seeds enter the class statistics.
+        'early_stop': _resolved(lambda: _calibration_early_stop_identity(cfg), {
+            key: cfg.get(key) for key in _CALIBRATION_EARLY_STOP_KEYS
+        }),
+        'engine_inputs': _calibration_engine_inputs(cfg),
+    }
+    if seeds is not None:
+        payload['calibration_seeds'] = _calibration_seed_ids(cfg, seeds)
+    return hashlib.sha1(_stable_cache_token(payload).encode('utf-8')).hexdigest()[:10]
+
+
+def get_cache_key(cfg: Dict[str, Any], seeds: Optional[Sequence[Any]] = None) -> str:
     """Build the detector-calibration cache identity for a resolved config.
 
     Add every option that changes class statistics, threshold ordering, or noise
@@ -1255,14 +1556,39 @@ def get_cache_key(cfg: Dict[str, Any]) -> str:
         corr_mode,
         noise_token,
         transport_token,
+        _calibration_identity_token(cfg, seeds),
         THRESHOLD_SCHEMA_TAG,
     ]
     token = "::".join(_stable_cache_token(p) for p in key_params)
     return hashlib.sha1(token.encode('utf-8')).hexdigest()
 
-def _thresholds_filename(cfg: Dict[str, Any]) -> Path:
+def _threshold_identity_digest(identity: str) -> str:
+    return hashlib.sha1(identity.encode('utf-8')).hexdigest()[:16]
+
+
+def _thresholds_filename(cfg: Dict[str, Any], seeds: Optional[Sequence[Any]] = None) -> Path:
     """
-    Build a filename that prevents threshold reuse across incompatible sweeps.
+    Build a short threshold file name: modulation, Nm, distance, symbol period
+    and transport model version for reading, then a hash of the complete file
+    identity, which the file also stores and which is compared on load.
+    """
+    pipeline_cfg = cfg['pipeline']
+    mode = str(pipeline_cfg.get('modulation', 'unknown')).lower()
+    nm = pipeline_cfg.get('Nm_per_symbol', None)
+    dist = pipeline_cfg.get('distance_um', None)
+    Ts = pipeline_cfg.get('symbol_period_s', None)
+    parts = [f"thresholds_{mode}"]
+    if nm is not None:   parts.append(f"Nm{float(nm):.0f}")
+    if dist is not None: parts.append(f"d{float(dist):.0f}um")
+    if Ts is not None:   parts.append(f"Ts{float(Ts):.3g}")
+    parts.append(TRANSPORT_MODEL_VERSION)
+    parts.append(_threshold_identity_digest(_threshold_file_identity(cfg, seeds)))
+    return project_root / "results" / "data" / ("_".join(parts) + ".json")
+
+
+def _threshold_file_identity(cfg: Dict[str, Any], seeds: Optional[Sequence[Any]] = None) -> str:
+    """
+    Return the complete identity that keeps thresholds of incompatible sweeps apart.
     """
     def _nt_pair_fingerprint(cfg):
         def pick(nt):
@@ -1285,7 +1611,6 @@ def _thresholds_filename(cfg: Dict[str, Any]) -> Path:
         base = f"{name_g}-{name_b}".lower().replace(' ', '')
         return base
 
-    results_dir = project_root / "results" / "data"
     mode = str(cfg['pipeline'].get('modulation', 'unknown')).lower()
     Ts = cfg['pipeline'].get('symbol_period_s', None)
     dist = cfg['pipeline'].get('distance_um', None)
@@ -1321,6 +1646,7 @@ def _thresholds_filename(cfg: Dict[str, Any]) -> Path:
     parts.append(TRANSPORT_MODEL_VERSION)
     transport_hash = hashlib.sha1(_transport_cache_token(cfg).encode("utf-8")).hexdigest()[:8]
     parts.append(f"transport{transport_hash}")
+    parts.append(f"id{_calibration_identity_token(cfg, seeds)}")
     if Ts is not None:   parts.append(f"Ts{float(Ts):.3g}")
     if win is not None:  parts.append(f"win{float(win):.3g}")
     parts.append(f"calisi{int(cal_isi)}")
@@ -1363,7 +1689,7 @@ def _thresholds_filename(cfg: Dict[str, Any]) -> Path:
     ctrl = 'wctrl' if bool(cfg['pipeline'].get('use_control_channel', True)) else 'noctrl'
     parts.append(f"profile{profile}")
     parts.append(ctrl)
-    return results_dir / ( "_".join(parts) + ".json" )
+    return "_".join(parts)
 
 def run_sequence_wrapper(cfg: Dict[str, Any], seed: int, attach_isi_meta: bool = False) -> Optional[Dict[str, Any]]:
     """
@@ -1402,6 +1728,7 @@ def run_sequence_wrapper(cfg: Dict[str, Any], seed: int, attach_isi_meta: bool =
     if attach_isi_meta:
         cfg['collect_isi_metrics'] = True
     
+    reject_engine_warmup_symbols(cfg)
     return run_sequence(cfg)
 
 def _persist_threshold_payload(threshold_file: Path,
@@ -1431,8 +1758,12 @@ def _persist_threshold_payload(threshold_file: Path,
         if verbose:
             print(f"💾 Saved thresholds to {threshold_file}")
     except Exception as e:
-        if verbose:
-            print(f"⚠️ Failed to save thresholds: {e}")
+        logger.warning(
+            "Threshold cache file not saved: %s (%s: %s); the thresholds are kept in the memory cache only.",
+            threshold_file,
+            type(e).__name__,
+            e,
+        )
 
 
 def calibrate_thresholds(cfg: Dict[str, Any], seeds: List[int], recalibrate: bool = False,
@@ -1454,7 +1785,8 @@ def calibrate_thresholds(cfg: Dict[str, Any], seeds: List[int], recalibrate: boo
     detector_mode = str(cfg['pipeline'].get('detector_mode', 'zscore')).lower()
     if detector_mode not in ('zscore', 'raw', 'whitened'):
         detector_mode = 'zscore'
-    threshold_file = _thresholds_filename(cfg)
+    threshold_file = _thresholds_filename(cfg, seeds)
+    threshold_identity = _threshold_file_identity(cfg, seeds)
 
     # ---------- small helpers ----------
     def _fingerprint_nt_pair(c: Dict[str, Any]) -> str:
@@ -1495,6 +1827,21 @@ def calibrate_thresholds(cfg: Dict[str, Any], seeds: List[int], recalibrate: boo
     cal_warmup_symbols = _resolve_calibration_warmup_symbols(cfg, cal_symbols_per_seed, cal_seq_policy)
     use_mixed_cal = cal_seq_policy == 'mixed'
     quick_rho_cc_measured = np.nan
+    calibration_failures: List[BaseException] = []
+
+    def _raise_no_samples(class_labels: List[str]) -> None:
+        message = (
+            f"{mode} threshold calibration collected no finite samples for "
+            + ", ".join(class_labels)
+            + f" (calibration seeds: {list(seeds[:max_seeds])}); no threshold is returned."
+        )
+        if calibration_failures:
+            last = calibration_failures[-1]
+            raise RuntimeError(
+                f"{message} {len(calibration_failures)} calibration run(s) failed; "
+                f"last error: {type(last).__name__}: {last}"
+            ) from last
+        raise RuntimeError(message)
 
     def _accumulate_trace(mode_key: str, symbol_key: Union[int, str], result: Optional[Dict[str, Any]]) -> None:
         if not collect_trace or not result:
@@ -1550,6 +1897,7 @@ def calibrate_thresholds(cfg: Dict[str, Any], seeds: List[int], recalibrate: boo
             tx_symbols=seq,
             warmup_symbols=cal_warmup_symbols,
             return_by_symbol=True,
+            failures=calibration_failures,
         )
 
     # ---------- try cache unless recalibrate ----------
@@ -1566,6 +1914,15 @@ def calibrate_thresholds(cfg: Dict[str, Any], seeds: List[int], recalibrate: boo
                 print(f"📁 Loaded cached thresholds from {threshold_file}")
 
             # Compatibility checks (invalidate on any mismatch)
+            if str(meta.get('version', '')) != THRESHOLD_SCHEMA_TAG:
+                if verbose: print("  ↪︎ cache invalid: threshold schema mismatch")
+                raise RuntimeError("cache: threshold schema mismatch")
+            if str(meta.get('calibration_identity_token', '')) != _calibration_identity_token(cfg, seeds):
+                if verbose: print("  ↪︎ cache invalid: calibration identity mismatch")
+                raise RuntimeError("cache: calibration_identity_token mismatch")
+            if str(meta.get('threshold_file_identity', '')) != threshold_identity:
+                if verbose: print("  ↪︎ cache invalid: threshold file identity mismatch")
+                raise RuntimeError("cache: threshold_file_identity mismatch")
             want_use_ctrl = bool(cfg['pipeline'].get('use_control_channel', True))
             have_use_ctrl = bool(meta.get('use_ctrl', want_use_ctrl))
             if have_use_ctrl != want_use_ctrl:
@@ -1758,8 +2115,8 @@ def calibrate_thresholds(cfg: Dict[str, Any], seeds: List[int], recalibrate: boo
                     r_da = per_symbol.get(0)
                     r_se = per_symbol.get(1)
             else:
-                r_da = run_calibration_symbols(cal_cfg_mosk, 0, mode='MoSK')  # DA class
-                r_se = run_calibration_symbols(cal_cfg_mosk, 1, mode='MoSK')  # SERO class
+                r_da = run_calibration_symbols(cal_cfg_mosk, 0, mode='MoSK', failures=calibration_failures)  # DA class
+                r_se = run_calibration_symbols(cal_cfg_mosk, 1, mode='MoSK', failures=calibration_failures)  # SERO class
             if r_da and 'q_values' in r_da:
                 mosk_stats['da'].extend(_clean(r_da['q_values']))
                 _accumulate_trace('MoSK', 0, r_da)
@@ -1791,9 +2148,11 @@ def calibrate_thresholds(cfg: Dict[str, Any], seeds: List[int], recalibrate: boo
                 m1, s1 = float(np.mean(mosk_stats['sero'])), max(float(np.std(mosk_stats['sero'])), 1e-15)
                 prev_tau = float(calculate_ml_threshold(m0, m1, s0, s1))
             else:
-                prev_tau = 0.0  # safe fallback
-                if verbose:
-                    print("⚠️  MoSK calibration collected no finite samples; using 0.0 fallback")
+                _raise_no_samples(
+                    [label for label, key in (("molecule class DA (MoSK symbol 0)", 'da'),
+                                              ("molecule class SERO (MoSK symbol 1)", 'sero'))
+                     if not mosk_stats[key]]
+                )
 
         thresholds['mosk_threshold'] = float(prev_tau)
 
@@ -1880,7 +2239,8 @@ def calibrate_thresholds(cfg: Dict[str, Any], seeds: List[int], recalibrate: boo
             else:
                 cal_cfg['pipeline']['random_seed'] = seed
                 for level in range(M):
-                    r = run_calibration_symbols(cal_cfg, level, mode='CSK', num_symbols=cal_symbols_per_seed)
+                    r = run_calibration_symbols(cal_cfg, level, mode='CSK', num_symbols=cal_symbols_per_seed,
+                                                failures=calibration_failures)
                     if r and 'q_values' in r:
                         level_stats[level].extend(_clean(r['q_values']))
                         _accumulate_trace('CSK', level, r)
@@ -1912,26 +2272,20 @@ def calibrate_thresholds(cfg: Dict[str, Any], seeds: List[int], recalibrate: boo
         # Use the converged thresholds, or derive one set from all available samples.
         final_tau = prev_tau_list
         if final_tau is None:
-            # Sparse classes fall back to neutral thresholds below rather than
-            # presenting an incomplete ML boundary set as calibrated.
+            # A level without samples has no ML boundary; refuse rather than
+            # presenting an incomplete boundary set as calibrated.
+            empty_levels = [level for level in range(M) if not level_stats[level]]
+            if empty_levels:
+                _raise_no_samples([f"CSK level {level}" for level in empty_levels])
             tau_list = []
-            ok = True
             for i in range(M - 1):
                 a = level_stats[i]; b = level_stats[i + 1]
-                if not a or not b:
-                    ok = False
-                    break
                 m0, s0 = float(np.mean(a)), max(float(np.std(a)), 1e-15)
                 m1, s1 = float(np.mean(b)), max(float(np.std(b)), 1e-15)
                 tau_list.append(float(calculate_ml_threshold(m0, m1, s0, s1)))
-            if ok:
-                qeff = _resolved_q_eff_e(cfg, target_channel)
-                tau_list.sort(reverse=(qeff < 0))
-                final_tau = tau_list
-            else:
-                final_tau = [0.0] * (M - 1)
-                if verbose:
-                    print("⚠️  CSK calibration incomplete; using 0.0 thresholds")
+            qeff = _resolved_q_eff_e(cfg, target_channel)
+            tau_list.sort(reverse=(qeff < 0))
+            final_tau = tau_list
 
         thresholds[f'csk_thresholds_{target_channel.lower()}'] = final_tau
         qeff_target = _resolved_q_eff_e(cfg, target_channel)
@@ -1970,7 +2324,7 @@ def calibrate_thresholds(cfg: Dict[str, Any], seeds: List[int], recalibrate: boo
             else:
                 cal_cfg['pipeline']['random_seed'] = seed
                 for sym in range(4):
-                    r = run_calibration_symbols(cal_cfg, sym, mode='Hybrid')
+                    r = run_calibration_symbols(cal_cfg, sym, mode='Hybrid', failures=calibration_failures)
                     if r and 'q_values' in r:
                         vals = _clean(r['q_values'])
                         if sym == 0:   stats['da_low'].extend(vals)
@@ -2017,10 +2371,12 @@ def calibrate_thresholds(cfg: Dict[str, Any], seeds: List[int], recalibrate: boo
                 prev_da_tau = float(calculate_ml_threshold(m_gl, m_gh, s_gl, s_gh))
                 prev_se_tau = float(calculate_ml_threshold(m_sl, m_sh, s_sl, s_sh))
             else:
-                prev_da_tau = prev_da_tau or 0.0
-                prev_se_tau = prev_se_tau or 0.0
-                if verbose:
-                    print("⚠️  Hybrid calibration incomplete; using 0.0 fallbacks")
+                _raise_no_samples(
+                    [f"Hybrid amplitude class {label} (symbol {sym})"
+                     for sym, (key, label) in enumerate((('da_low', 'DA low'), ('da_high', 'DA high'),
+                                                         ('sero_low', 'SERO low'), ('sero_high', 'SERO high')))
+                     if not stats[key]]
+                )
 
         thresholds['hybrid_threshold_da'] = float(prev_da_tau)
         thresholds['hybrid_threshold_sero'] = float(prev_se_tau)
@@ -2073,6 +2429,9 @@ def calibrate_thresholds(cfg: Dict[str, Any], seeds: List[int], recalibrate: boo
         "electrical_noise_model_version": ELECTRICAL_NOISE_MODEL_VERSION,
         "rng_stream_schema_version": RNG_STREAM_SCHEMA_VERSION,
         "noise_cache_token": _noise_cache_token(cfg),
+        "calibration_identity_token": _calibration_identity_token(cfg, seeds),
+        "calibration_seed_ids": _calibration_seed_ids(cfg, seeds),
+        "threshold_file_identity": threshold_identity,
         "detector_mode": detector_mode,
         "timestamp": time.time()
     }
@@ -2292,8 +2651,9 @@ def calibrate_thresholds_cached(cfg: Dict[str, Any], seeds: List[int], recalibra
                     updated['rho_signal_ctrl_fallback_reason'] = ''
                     updated['rho_signal_ctrl_fallback_applied'] = False
                     return updated, True
-        except Exception:
-            pass
+        except Exception as exc:
+            # The thresholds themselves stay valid; only the correlation backfill is skipped.
+            calibration_service.warn_calibration_failure("threshold cache correlation backfill", cfg, exc)
         return thresholds, False
 
     cfg_clean = deepcopy(cfg)
@@ -2312,8 +2672,8 @@ def calibrate_thresholds_cached(cfg: Dict[str, Any], seeds: List[int], recalibra
     cfg = cfg_clean
     corr_mode = _get_correlation_mode(cfg)
 
-    cache_key = get_cache_key(cfg)
-    threshold_file = _thresholds_filename(cfg)
+    cache_key = get_cache_key(cfg, seeds)
+    threshold_file = _thresholds_filename(cfg, seeds)
     
     # If recalibrating, clear both memory and disk cache
     if recalibrate:
@@ -2330,7 +2690,7 @@ def calibrate_thresholds_cached(cfg: Dict[str, Any], seeds: List[int], recalibra
     if cache_key in calibration_cache:
         cached_result = calibration_cache[cache_key]
         if '__meta__' not in cached_result:
-            threshold_file = _thresholds_filename(cfg)
+            threshold_file = _thresholds_filename(cfg, seeds)
             if threshold_file.exists():
                 try:
                     with open(threshold_file, 'r', encoding='utf-8') as fh:
@@ -2578,8 +2938,11 @@ def apply_cli_overrides(cfg: Dict[str, Any], args: argparse.Namespace) -> Dict[s
     _resolve_channel_profile(cfg, args)
     _resolve_csk_level_scheme(cfg, args)
 
-    # A run-specific ceiling bounds the LoD bracketing search.
-    if hasattr(args, 'lod_max_nm') and args.lod_max_nm is not None:
+    # A run-specific ceiling bounds the LoD bracketing search. Without --lod-max-nm
+    # the configuration's pipeline.lod_nm_max applies; the resolved value is kept on
+    # args because the LoD stage reads it from there.
+    if hasattr(args, 'lod_max_nm'):
+        args.lod_max_nm = lod_search_service.resolve_lod_nm_max(cfg, args.lod_max_nm)
         cfg.setdefault('pipeline', {})['lod_nm_max'] = int(args.lod_max_nm)
     
     return cfg
@@ -3475,6 +3838,14 @@ def _clear_csv_with_metadata(csv_path: Path) -> None:
             pass
 
 
+def _csv_has_data_rows(csv_path: Path) -> bool:
+    """True when the table exists and holds at least one row below its header."""
+    try:
+        return csv_path.is_file() and not pd.read_csv(csv_path, nrows=1).empty
+    except (OSError, ValueError):
+        return False
+
+
 def _update_branch_csv(stage: str,
                        branch_csv: Path,
                        new_frames: Iterable[pd.DataFrame],
@@ -3584,16 +3955,32 @@ def _merge_branch_csv(canonical_csv: Path,
                       dedupe_fn: Callable[[pd.DataFrame], pd.DataFrame]) -> None:
     for path in branch_paths + [canonical_csv]:
         flush_staged_rows(path)
-    frames: List[pd.DataFrame] = []
+    canonical_frame = pd.DataFrame()
+    branch_frames: List[pd.DataFrame] = []
     # Canonical must be read first so newer branch rows win during keep='last' de-dupe.
     for path in [canonical_csv] + branch_paths:
         if path.exists():
             try:
                 frame = _filter_transport_model_dataframe(pd.read_csv(path))
                 if not frame.empty:
-                    frames.append(frame)
+                    if path == canonical_csv:
+                        canonical_frame = frame
+                    else:
+                        branch_frames.append(frame)
             except Exception as exc:
                 print(f"⚠️  Warning: could not read {path.name} during merge ({exc})")
+    # Single-configuration tables keep, per CTRL state, the configuration of their branches;
+    # the other canonical rows are first moved to the table's archive with this module's writer.
+    if (not canonical_frame.empty
+            and stage_results_service.stage_for_csv(canonical_csv) in stage_results_service.SINGLE_CONFIGURATION_STAGES):
+        canonical_frame = stage_results_service.drop_canonical_rows_of_other_configurations(
+            canonical_frame,
+            branch_frames,
+            table_csv=canonical_csv,
+            with_lock=_with_file_lock,
+            write_unlocked=_write_prepared_csv_unlocked,
+        )
+    frames = [frame for frame in [canonical_frame] + branch_frames if not frame.empty]
     if not frames:
         return
     combined = pd.concat(frames, ignore_index=True)
@@ -3958,6 +4345,83 @@ def _value_key(v):
     Backward-compatibility shim forwarding to the canonical value key helper.
     """
     return canonical_value_key(v)
+
+
+# Settings that change neither the model nor the detector of a sweep: run control,
+# sample size (seed count, sequence length), the grids of the stages, and noise
+# payloads measured from the configuration itself.
+_SWEEP_BASE_HASH_IGNORED_TOPLEVEL_KEYS: Set[str] = _CACHE_STRIP_TOPLEVEL_KEYS | {
+    '_watchdog_secs',
+    '_nonlod_watchdog_secs',
+    '_seed_timeout_retry_budget',
+    '_seed_restart_limit',
+    '_stage13_target_ci',
+    '_stage13_min_ci_seeds',
+    '_last_lod_validation_seeds',
+    '_last_lod_validation_symbols',
+    '_last_lod_validation_errors',
+    '_lod_seed_cache_hash',
+    'Nm_range',
+    'lod_distances_um',
+    '_lod_distances_default',
+    '_noise_freeze_map',
+    '_noise_freeze_distance_map',
+}
+_SWEEP_BASE_HASH_IGNORED_PIPELINE_KEYS: Set[str] = _CACHE_STRIP_PIPELINE_KEYS | {
+    'sequence_length',
+    'distances_um',
+}
+
+
+def _sweep_base_config_hash(cfg: Dict[str, Any], sweep_param: str) -> str:
+    """Return one hash for the configuration of a whole sweep.
+
+    Unlike ``sweep_config_hash`` (one value per point, including the point's
+    thresholds), it leaves out the swept value, the seeds and the settings listed
+    above, so every row of one curve shares it and a run that only extends the
+    sweep grid with the same configuration reproduces it.
+    """
+    cfg_hash = {key: value for key, value in cfg.items() if key not in _SWEEP_BASE_HASH_IGNORED_TOPLEVEL_KEYS}
+    cfg_hash = deepcopy(cfg_hash)
+    pipeline_cfg = cfg_hash.get('pipeline')
+    if isinstance(pipeline_cfg, dict):
+        for key in _SWEEP_BASE_HASH_IGNORED_PIPELINE_KEYS:
+            pipeline_cfg.pop(key, None)
+    section_path, _, field = str(sweep_param).rpartition('.')
+    target: Any = cfg_hash
+    for key in (section_path.split('.') if section_path else []):
+        target = target.get(key) if isinstance(target, dict) else None
+    if isinstance(target, dict):
+        target.pop(field, None)
+    payload = {
+        'base_hash_schema': 'sweep_base_v1',
+        'sweep_param': str(sweep_param),
+        'cfg': _json_safe(cfg_hash),
+        'transport_model_version': TRANSPORT_MODEL_VERSION,
+        'electrical_noise_model_version': ELECTRICAL_NOISE_MODEL_VERSION,
+        'rng_stream_schema_version': RNG_STREAM_SCHEMA_VERSION,
+    }
+    try:
+        blob = json.dumps(payload, sort_keys=True, default=str)
+    except TypeError:
+        blob = json.dumps(str(payload), sort_keys=True, default=str)
+    return hashlib.sha1(blob.encode('utf-8')).hexdigest()[:16]
+
+
+def _uniform_result_value(results: Sequence[Mapping[str, Any]], key: str, default: Any) -> Any:
+    """Return the value that the seed results of one point report for ``key``."""
+    values = []
+    for record in results:
+        value = record.get(key)
+        if value is None or (isinstance(value, float) and math.isnan(value)):
+            continue
+        if value not in values:
+            values.append(value)
+    if not values:
+        return default
+    if len(values) == 1:
+        return values[0]
+    return "|".join(str(value) for value in values)
 
 
 def _cached_sanitized_freeze_payload(cfg_root: Dict[str, Any],
@@ -4702,7 +5166,12 @@ def _run_distance_metric_sweep(cfg: Dict[str, Any],
         _merge_branch_csv(dist_csv, [dist_csv_branch, dist_csv_other], _dedupe_distance_dataframe)
 
     results_path = dist_csv_branch if args.ablation_parallel else dist_csv
-    if args.ablation_parallel:
+    # The table itself decides the message. The combined frame above is no sign of it: the branch
+    # accumulator keeps no rows of the distance stage, so that frame is empty after every sweep.
+    if not _csv_has_data_rows(results_path):
+        # Every point was skipped (the warnings above say why): no table to announce.
+        print(f"Distance sweep: no row was written to {results_path}")
+    elif args.ablation_parallel:
         print(f"? Distance sweep results saved to {results_path} (branch; canonical merge deferred)")
     else:
         print(f"? Distance sweep results saved to {results_path}")
@@ -5208,8 +5677,9 @@ def build_argument_parser() -> argparse.ArgumentParser:
                         help="How many distances to run concurrently in LoD sweep (default: 8).")
     parser.add_argument("--lod-distance-warmup-count", type=int, default=0,
                         help="Run the first N LoD distances serially to seed history warm-starts (default: 0).")
-    parser.add_argument("--lod-max-nm", type=int, default=1000000,
-                        help="Upper bound for Nm during LoD search (default: 1000000).")
+    parser.add_argument("--lod-max-nm", type=int, default=None,
+                        help="Upper bound for Nm during LoD search (default: pipeline.lod_nm_max of the "
+                             "configuration, else 1000000).")
     parser.add_argument(
         "--ts-warn-only",
         action=argparse.BooleanOptionalAction,
@@ -5419,8 +5889,14 @@ def run_calibration_symbols(cfg: Dict[str, Any],
                             num_symbols: int = 100,
                             tx_symbols: Optional[Sequence[int]] = None,
                             warmup_symbols: int = 0,
-                            return_by_symbol: bool = False) -> Optional[Dict[str, Any]]:
-    """Return calibration statistics from one authoritative sequence run."""
+                            return_by_symbol: bool = False,
+                            failures: Optional[List[BaseException]] = None) -> Optional[Dict[str, Any]]:
+    """Return calibration statistics from one authoritative sequence run.
+
+    A failed run returns None; when ``failures`` is given, the exception is
+    appended to it so that the caller can report why no data was collected.
+    """
+    reject_engine_warmup_symbols(cfg)
     try:
         cal_cfg = deepcopy(cfg)
         cal_cfg['disable_progress'] = True
@@ -5679,7 +6155,9 @@ def run_calibration_symbols(cfg: Dict[str, Any],
             result['rho_cc_measured'] = rho_cc_measured
             result['rho_signal_ctrl_measured'] = rho_signal_measured
         return result
-    except Exception:
+    except Exception as exc:
+        if failures is not None:
+            failures.append(exc)
         return None
 
 
@@ -5689,6 +6167,7 @@ def _measure_rho_for_seed(cfg: Dict[str, Any], mode: str) -> float:
         return float('nan')
     if mode not in ('CSK', 'Hybrid'):
         return float('nan')
+    reject_engine_warmup_symbols(cfg)
     try:
         cal = deepcopy(cfg)
         pipeline = cal.setdefault('pipeline', {})
@@ -5774,9 +6253,17 @@ def _build_freeze_snapshot(cfg_base: Dict[str, Any],
     use_ctrl = bool(cfg_snap['pipeline'].get('use_control_channel', True))
     mod = cfg_snap['pipeline']['modulation']
 
-    rho_pre = float(noise_cfg.get('rho_corr', noise_cfg.get('rho_correlated', 0.9)))
+    # Use the correlations of the PSD-integrated covariance, as run_sequence and
+    # threshold calibration do; the configured scalars are fallbacks only.
+    rho_pre_cfg = float(noise_cfg.get('rho_corr', noise_cfg.get('rho_correlated', 0.9)))
     rho_post_default = float(noise_cfg.get('effective_correlation', 0.0))
-    rho_post = float(noise_cfg.get('rho_between_channels_after_ctrl', rho_post_default))
+    rho_post_cfg = float(noise_cfg.get('rho_between_channels_after_ctrl', rho_post_default))
+    rho_pre = float(noise_components.get(
+        'rho_pre_ctrl_total_covariance', noise_components.get('rho_pre_ctrl', rho_pre_cfg)
+    ))
+    rho_post = float(noise_components.get(
+        'rho_post_ctrl_total_covariance', noise_components.get('rho_post_ctrl', rho_post_cfg)
+    ))
 
     if mod == 'MoSK':
         rho_for_diff = rho_pre
@@ -5816,8 +6303,10 @@ def _build_freeze_snapshot(cfg_base: Dict[str, Any],
         'detector_mode': detector_mode,
     }
 
+    # The id names what decides: the threshold entries the engine applies and the
+    # calibrated decision window, not the time stamp and provenance of the fit.
     fingerprint = json.dumps({
-        "thresholds": _json_safe(thresholds),
+        "thresholds": _json_safe(sweep_service._threshold_resume_identity(thresholds)),
         "noise": _json_safe(noise_payload),
         "detector_mode": detector_mode,
         "param": param_name,
@@ -6265,7 +6754,8 @@ def run_zero_signal_noise_analysis(
             elif _should_apply_threshold_key(key):
                 cfg_noise_ready.setdefault('pipeline', {})[key] = value
     except Exception as exc:
-        print(f"??  Pre-noise calibration skipped: {exc}")
+        # The zero-signal records below measure noise only; they do not use thresholds.
+        calibration_service.warn_calibration_failure("zero-signal noise sweep (pre-noise calibration)", cfg_noise_ready, exc)
 
     noise_rows: List[Dict[str, Any]] = []
 
@@ -6361,6 +6851,47 @@ def run_param_seed_combo(cfg_base: Dict[str, Any], param_name: str,
     )
 
 # ============= SWEEPS (generic) =============
+def _warn_sweep(message: str) -> None:
+    """Log a sweep warning and make sure it reaches the console."""
+    logger.warning(message)
+    if logger.hasHandlers():
+        # Without handlers the logging module itself writes the warning to stderr.
+        print(f"WARNING: {message}")
+
+
+def _finish_sweep_skips(sweep_name: str,
+                        sweep_param: str,
+                        skipped_points: List[str],
+                        last_reason: str,
+                        *,
+                        rows_written: int,
+                        seeds_requested: bool,
+                        cancelled: bool,
+                        all_refused_by_budget: bool) -> None:
+    """Summarise the skipped points of a sweep; raise when the sweep wrote no row at all.
+
+    A sweep whose every point the engine refuses for a sample budget is reported
+    with a warning instead: the configuration has nothing to compute there.
+    """
+    if not skipped_points:
+        return
+    points = f"{sweep_param} = {', '.join(skipped_points)}"
+    _warn_sweep(f"{sweep_name}: {len(skipped_points)} point(s) skipped without a row ({points})")
+    if rows_written > 0 or not seeds_requested or cancelled:
+        return
+    if all_refused_by_budget:
+        _warn_sweep(
+            f"{sweep_name}: no row was written: the engine refuses the record of every point "
+            f"for a sample budget ({points}); last error: {last_reason}"
+        )
+        return
+    # A stage must not report a table that this sweep never wrote.
+    raise RuntimeError(
+        f"{sweep_name}: no row was written; no seed returned a result at any of the "
+        f"{len(skipped_points)} point(s) ({points}); last error: {last_reason}"
+    )
+
+
 def run_sweep(cfg: Dict[str, Any],
               seeds: List[int],
               sweep_param: str,
@@ -6414,6 +6945,7 @@ def run_sweep(cfg: Dict[str, Any],
     desired_ctrl = prep.desired_ctrl
     resume_hashes = prep.resume_hashes
     use_ctrl_by_value = prep.use_ctrl_by_value
+    base_config_hash = _sweep_base_config_hash(cfg, sweep_param)
 
     job_bar: Optional[Any] = None
     inline_total_jobs = 0
@@ -6472,7 +7004,11 @@ def run_sweep(cfg: Dict[str, Any],
         else:
             timeout_s = int(cfg.get('_nonlod_watchdog_secs', cfg.get('_watchdog_secs', 600)))
         timeout_wait = timeout_s if timeout_s and timeout_s > 0 else None
-    
+        skipped_points: List[str] = []
+        last_skip_reason = ""
+        budget_refused_points = 0
+        sweep_cancelled = False
+
         for v in values_to_run:
             thresholds_override = dict(thresholds_map.get(v, {}))
             exec_outcome = sweep_service.execute_value_seed_jobs(
@@ -6497,10 +7033,22 @@ def run_sweep(cfg: Dict[str, Any],
             )
             inline_done = exec_outcome.inline_done
             if exec_outcome.cancelled:
+                sweep_cancelled = True
                 break
 
             results = exec_outcome.results
             if not results:
+                if seeds:
+                    # The point gets no row; say so, with the engine's reason.
+                    reason = exec_outcome.last_error or "no seed returned a result (the error of each seed is printed above)"
+                    skipped_points.append(_value_key(v))
+                    last_skip_reason = reason
+                    if 0 < exec_outcome.failed_seeds == exec_outcome.budget_refused_seeds:
+                        budget_refused_points += 1
+                    _warn_sweep(
+                        f"{sweep_name}: point {sweep_param}={_value_key(v)} skipped, no row written: "
+                        f"none of {len(seeds)} seed(s) returned a result; last error: {reason}"
+                    )
                 continue
 
             # Aggregate across seeds for this value
@@ -7111,6 +7659,7 @@ def run_sweep(cfg: Dict[str, Any],
             row: Dict[str, Any] = {
                 sweep_param: v,
                 'sweep_config_hash': resume_hashes.get(_value_key(v), ""),
+                'sweep_base_config_hash': base_config_hash,
                 'ser': ser,
                 'R_eff_bps': R_eff_bps,
                 'snr_db': snr_db,
@@ -7205,6 +7754,11 @@ def run_sweep(cfg: Dict[str, Any],
                 'ser_ci_high': float(ci_high),
                 'burst_shape': burst_shape_val,
                 'T_release_ms': med_t_release,
+                # Engine options as the seed runs report them.
+                'transport_boundary': _uniform_result_value(results, 'transport_boundary', ''),
+                'decision_window_anchor': _uniform_result_value(results, 'detection_window_anchor', ''),
+                'decision_window_start_s': _uniform_result_value(results, 'detection_window_start_s', float('nan')),
+                'warmup_symbols': _uniform_result_value(results, 'warmup_symbols', float('nan')),
             }
             if csk_debug_row:
                 row.update(csk_debug_row)
@@ -7290,7 +7844,18 @@ def run_sweep(cfg: Dict[str, Any],
             # Append this value's aggregated row immediately (crash‑safe)
             if persist_csv is not None:
                 append_row_atomic(persist_csv, row, list(row.keys()))
-    
+
+        _finish_sweep_skips(
+            sweep_name,
+            sweep_param,
+            skipped_points,
+            last_skip_reason,
+            rows_written=len(aggregated_rows) + len(completed_values),
+            seeds_requested=bool(seeds),
+            cancelled=sweep_cancelled or CANCEL.is_set(),
+            all_refused_by_budget=budget_refused_points == len(skipped_points),
+        )
+
     finally:
         if job_bar is not None:
             try:
@@ -7548,8 +8113,8 @@ def run_csk_nt_pair_sweeps(args, cfg_base: Dict[str, Any], seeds: List[int], nm_
         except ValueError as e:
             print(f"  • {e}; skipping")
             continue
-        # Calibrate for this pair (short, cached)
-        cal_seeds = list(range(10))
+        # Calibrate for this pair (short, cached), on IDs that no evaluation seed uses.
+        cal_seeds = calibration_service.calibration_seeds_for_evaluation(seeds, 10)
         thresholds = calibrate_thresholds_cached(cfg_pair, cal_seeds, args.recalibrate)
         _apply_thresholds_into_cfg(cfg_pair, thresholds)
         out_csv = data_dir / f"ser_vs_nm_csk_{first.lower()}_{second.lower()}.csv"
@@ -7757,13 +8322,20 @@ def run_one_mode(args: argparse.Namespace, mode: str) -> None:
     
     # Resolve CLI overrides before deriving grids or cache identities.
     cfg = apply_cli_overrides(cfg, args)
-    validate_physical_config(cfg, source="configuration after CLI overrides")
 
     runtime_enable_isi = bool(cfg.get('pipeline', {}).get('enable_isi', False))
     if getattr(args, 'enable_isi', False):
         runtime_enable_isi = True
     elif getattr(args, 'disable_isi', False):
         runtime_enable_isi = False
+
+    # Repeat the launch checks on the configuration as the stages will run it, so
+    # that a command-line value cannot bypass a check the configuration file passed.
+    cfg_launch = deepcopy(cfg)
+    cfg_launch['pipeline']['sequence_length'] = args.sequence_length
+    cfg_launch['pipeline']['modulation'] = mode
+    cfg_launch['pipeline']['enable_isi'] = runtime_enable_isi
+    validate_launch_config_schema(cfg_launch, source="configuration after command-line overrides")
 
     baseline_detection = {
         'decision_window_policy': cfg.get('detection', {}).get('decision_window_policy'),
@@ -8453,6 +9025,7 @@ def integration_test_noise_correlation() -> None:
                     )
                     sigma_independent = math.sqrt(max(sigma_da * sigma_da + sigma_sero * sigma_sero, 0.0))
     
+                    reject_engine_warmup_symbols(test_config)
                     result = run_sequence(deepcopy(test_config))
                     actual_sigma_diff = float(result.get('noise_sigma_I_diff', 0.0))
                     delta = abs(actual_sigma_diff - expected_sigma_diff)

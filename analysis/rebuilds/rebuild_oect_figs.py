@@ -15,6 +15,13 @@ Outputs in ``results/figures/notebook_replicas`` are kept stable:
 
 from __future__ import annotations
 
+if not __package__:  # Run by path: this checkout goes first on the import path.
+    import sys
+    from pathlib import Path
+    _CHECKOUT_ROOT = str(next(p for p in Path(__file__).resolve().parents if (p / "analysis" / "__init__.py").is_file()))
+    if sys.path[:1] != [_CHECKOUT_ROOT]:
+        sys.path.insert(0, _CHECKOUT_ROOT)
+
 from collections.abc import Mapping
 from dataclasses import dataclass
 import math
@@ -35,10 +42,7 @@ from numpy.typing import NDArray
 from scipy.signal import welch  # type: ignore[import-untyped]
 import yaml
 
-# Support direct execution from outside the repository root.
 project_root = Path(__file__).resolve().parents[2]
-if str(project_root) not in sys.path:
-    sys.path.append(str(project_root))
 
 from analysis.common.ieee_plot_style import apply_ieee_style, okabe_ito  # noqa: E402
 from src.constants import BOLTZMANN  # noqa: E402

@@ -17,6 +17,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from analysis.services.calibration import reporting_calibration_failure, warn_calibration_failure
+
 
 def analytic_lod_bracket(
     backend: Any,
@@ -61,7 +63,8 @@ def analytic_lod_bracket(
                 cfg_p["pipeline"]["time_window_s"] = max(cfg_p["pipeline"].get("time_window_s", 0.0), min_win)
                 cfg_p["detection"]["decision_window_s"] = min_win
 
-                th = backend.calibrate_thresholds_cached(cfg_p, list(range(min(3, len(seeds)))))
+                with reporting_calibration_failure("analytic LoD bracket", cfg_p):
+                    th = backend.calibrate_thresholds_cached(cfg_p, list(range(min(3, len(seeds)))))
                 backend._apply_thresholds_into_cfg(cfg_p, th)
 
                 if mode == "MoSK":
@@ -233,7 +236,9 @@ def validate_and_fix_bracket(
             try:
                 cfg_cal = deepcopy(cfg_test)
                 th_override = backend.calibrate_thresholds_cached(cfg_cal, list(range(4)))
-            except Exception:
+            except Exception as exc:
+                # The seed runs below then calibrate at this Nm themselves.
+                warn_calibration_failure("LoD bracket quick SER", cfg_cal, exc)
                 th_override = {}
 
         debug_entry: Optional[Dict[str, Any]] = None

@@ -47,8 +47,8 @@ SOURCE_DIRS = (
 
 DOC_FILES = (
     "CLI_REFERENCE.md",
-    "MC-BRIDGE_User_Manual_v1.0.docx",
-    "MC-BRIDGE_User_Manual_v1.0.pdf",
+    "MC-BRIDGE_User_Manual_v1.1.docx",
+    "MC-BRIDGE_User_Manual_v1.1.pdf",
     "USER_MANUAL.md",
     "VERSIONING.md",
 )
@@ -123,6 +123,29 @@ EXCLUDED_RELATIVE_FILES = {
 
 EXCLUDED_SUFFIXES = {".pyc", ".pyo"}
 
+# Text files are written with canonical line endings (LF; CRLF for Windows
+# scripts) before they are hashed, so the manifest does not depend on the
+# line-ending settings of the checkout the tree is built from. The suffixes
+# match the text suffixes of tools/verify_release_tree.py.
+TEXT_SUFFIXES = {
+    ".bat",
+    ".cff",
+    ".csv",
+    ".in",
+    ".json",
+    ".m",
+    ".md",
+    ".mjs",
+    ".ps1",
+    ".py",
+    ".toml",
+    ".txt",
+    ".yaml",
+    ".yml",
+}
+TEXT_FILE_NAMES = {".gitattributes", ".gitignore", "LICENSE", "Makefile"}
+CRLF_SUFFIXES = {".bat", ".ps1"}
+
 REQUIRED_PUBLIC_BASE_PATHS = {
     Path("analysis/services/lod_qualification.py"),
     Path("analysis/services/uncertainty.py"),
@@ -151,9 +174,26 @@ def _allowed(relative: Path) -> bool:
     return True
 
 
+def _is_text_file(name: str) -> bool:
+    return Path(name).suffix.lower() in TEXT_SUFFIXES or name in TEXT_FILE_NAMES
+
+
+def _canonical_text_bytes(name: str, data: bytes) -> bytes:
+    """Return text with LF line endings, or CRLF for ``.bat`` and ``.ps1`` files."""
+
+    data = data.replace(b"\r\n", b"\n")
+    if Path(name).suffix.lower() in CRLF_SUFFIXES:
+        data = data.replace(b"\n", b"\r\n")
+    return data
+
+
 def _copy_file(source: Path, destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, destination)
+    if not _is_text_file(destination.name):
+        shutil.copy2(source, destination)
+        return
+    destination.write_bytes(_canonical_text_bytes(destination.name, source.read_bytes()))
+    shutil.copystat(source, destination)
 
 
 def _clear_readonly_and_retry(function, path: str, _exc_info) -> None:
@@ -245,15 +285,20 @@ def _release_version() -> str:
     return match.group(1)
 
 
-def _write_manifest() -> None:
+def _write_manifest(output: Path = OUTPUT) -> None:
+    # Native Path ordering is case-sensitive on POSIX and case-insensitive on Windows.
+    def path_key(path: Path) -> tuple[str, str]:
+        name = path.relative_to(output).as_posix()
+        return name.casefold(), name
+
     files = [
         path
-        for path in sorted(OUTPUT.rglob("*"))
+        for path in sorted(output.rglob("*"), key=path_key)
         if path.is_file() and path.name != "RELEASE_MANIFEST.json"
     ]
     records = [
         {
-            "path": path.relative_to(OUTPUT).as_posix(),
+            "path": path.relative_to(output).as_posix(),
             "size_bytes": path.stat().st_size,
             "sha256": _sha256(path),
         }
@@ -266,9 +311,10 @@ def _write_manifest() -> None:
         "total_bytes": sum(record["size_bytes"] for record in records),
         "files": records,
     }
-    (OUTPUT / "RELEASE_MANIFEST.json").write_text(
+    (output / "RELEASE_MANIFEST.json").write_text(
         json.dumps(payload, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
+        newline="\n",
     )
 
 

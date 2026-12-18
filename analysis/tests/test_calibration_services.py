@@ -107,8 +107,9 @@ def test_threshold_cache_defaults_to_runtime_isi_and_preserves_override(monkeypa
     override_cfg = _threshold_cache_cfg(enable_isi=True)
     override_cfg["_cal_enable_isi"] = False
 
-    assert "calisi1" in core._thresholds_filename(runtime_isi_cfg).name
-    assert "calisi0" in core._thresholds_filename(override_cfg).name
+    assert "calisi1" in core._threshold_file_identity(runtime_isi_cfg)
+    assert "calisi0" in core._threshold_file_identity(override_cfg)
+    assert core._thresholds_filename(runtime_isi_cfg).name != core._thresholds_filename(override_cfg).name
     assert not (tmp_path / "results").exists()
 
 

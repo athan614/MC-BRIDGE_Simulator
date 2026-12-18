@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import re
 
@@ -202,6 +203,158 @@ def test_release_verifier_detects_stale_or_orphaned_source_files(
 
     assert "Released file is stale relative to source: same.txt" in errors
     assert "Released file has no current source counterpart: orphan.txt" in errors
+
+
+def test_builder_and_verifier_classify_text_files_alike() -> None:
+    assert builder.TEXT_SUFFIXES == verifier.TEXT_SUFFIXES
+    assert builder.TEXT_FILE_NAMES == verifier.TEXT_FILE_NAMES
+    assert builder.CRLF_SUFFIXES == verifier.CRLF_SUFFIXES == {".bat", ".ps1"}
+
+
+def _gitattributes_text_suffixes(path: Path) -> set[str]:
+    suffixes = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[0].startswith("*.") and "text" in fields[1:]:
+            suffixes.add(fields[0][1:].lower())
+    return suffixes
+
+
+def test_every_suffix_that_gitattributes_declares_as_text_is_text_for_both_tools() -> None:
+    gitattributes = Path(__file__).resolve().parents[2] / ".gitattributes"
+    if not gitattributes.is_file():
+        pytest.skip(".gitattributes is not present in this tree")
+    declared = _gitattributes_text_suffixes(gitattributes)
+
+    assert {".csv", ".m", ".py"} <= declared
+    assert declared <= builder.TEXT_SUFFIXES
+    assert declared <= verifier.TEXT_SUFFIXES
+
+
+@pytest.mark.parametrize("name", ["table.csv", "model.m"])
+def test_csv_and_m_files_are_written_and_hashed_with_lf_endings(tmp_path: Path, name: str) -> None:
+    lf = tmp_path / "lf" / name
+    crlf = tmp_path / "crlf" / name
+    for path, newline in ((lf, b"\n"), (crlf, b"\r\n")):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"a,b\n1,2\n".replace(b"\n", newline))
+
+    for source in (lf, crlf):
+        destination = tmp_path / "release" / source.parent.name / name
+        builder._copy_file(source, destination)
+        assert destination.read_bytes() == b"a,b\n1,2\n"
+
+    assert verifier._canonical_sha256(crlf) == verifier._canonical_sha256(lf)
+
+
+def _write_release_sources(root: Path, newline: bytes) -> dict[str, Path]:
+    texts = {
+        "LICENSE": b"MIT License\nCopyright\n",
+        "README.md": b"# Title\n\nText line.\n",
+        "Setup_MC-BRIDGE.bat": b"@echo off\necho setup\n",
+        "src/module.py": b'"""Doc."""\n\nVALUE = 1\n',
+    }
+    sources: dict[str, Path] = {}
+    for relative, text in texts.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.replace(b"\n", newline))
+        sources[relative] = path
+    binary = root / "docs" / "images" / "figure.png"
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(b"\x89PNG\r\n\x1a\n\r\nbinary\nIEND")
+    sources["docs/images/figure.png"] = binary
+    return sources
+
+
+def test_manifest_orders_mixed_case_paths_consistently(tmp_path: Path) -> None:
+    _write_release_sources(tmp_path, b"\n")
+    builder._write_manifest(tmp_path)
+    manifest = json.loads((tmp_path / "RELEASE_MANIFEST.json").read_text(encoding="utf-8"))
+    assert [entry["path"] for entry in manifest["files"]] == [
+        "docs/images/figure.png",
+        "LICENSE",
+        "README.md",
+        "Setup_MC-BRIDGE.bat",
+        "src/module.py",
+    ]
+
+
+def test_manifest_does_not_depend_on_checkout_line_endings(tmp_path: Path) -> None:
+    manifests = []
+    for label, newline in (("lf", b"\n"), ("crlf", b"\r\n")):
+        sources = _write_release_sources(tmp_path / f"source_{label}", newline)
+        output = tmp_path / f"release_{label}"
+        for relative, source in sources.items():
+            builder._copy_file(source, output / relative)
+        builder._write_manifest(output)
+        manifests.append((output / "RELEASE_MANIFEST.json").read_bytes())
+
+        assert (output / "src/module.py").read_bytes() == b'"""Doc."""\n\nVALUE = 1\n'
+        assert (output / "LICENSE").read_bytes() == b"MIT License\nCopyright\n"
+        assert (output / "Setup_MC-BRIDGE.bat").read_bytes() == b"@echo off\r\necho setup\r\n"
+        assert (output / "docs/images/figure.png").read_bytes() == sources[
+            "docs/images/figure.png"
+        ].read_bytes()
+
+    assert manifests[0] == manifests[1]
+    assert b"\r" not in manifests[0]
+
+
+def test_release_verifier_compares_source_parity_in_canonical_line_endings(
+    tmp_path: Path,
+) -> None:
+    source_root = tmp_path / "source"
+    release_root = tmp_path / "release"
+    _write_release_sources(source_root, b"\r\n")
+    released = _write_release_sources(release_root, b"\n")
+    bat = released["Setup_MC-BRIDGE.bat"]
+    bat.write_bytes(bat.read_bytes().replace(b"\n", b"\r\n"))
+    errors: list[str] = []
+
+    verifier._verify_source_parity(release_root, source_root, errors)
+
+    assert errors == []
+
+    (source_root / "src/module.py").write_bytes(b'"""Doc."""\r\n\r\nVALUE = 2\r\n')
+    verifier._verify_source_parity(release_root, source_root, errors)
+
+    assert errors == ["Released file is stale relative to source: src/module.py"]
+
+
+def test_release_metadata_names_the_runtime_version() -> None:
+    version = builder._release_version()
+    major_minor = ".".join(version.split(".")[:2])
+    root = builder.ROOT
+
+    def read(relative: str) -> str:
+        return (root / relative).read_text(encoding="utf-8")
+
+    assert f'version: "{version}"' in read("CITATION.cff")
+    assert f"## [{version}]" in read("CHANGELOG.md")
+    assert f"[{version}]: https://" in read("CHANGELOG.md")
+    readme = read("README.md")
+    assert f"badge/version-{version}-" in readme
+    assert f"`MC-BRIDGE {version}`" in readme
+    assert f"tag **v{version}**" in readme
+    manual = read("docs/USER_MANUAL.md")
+    assert f"**Version:** {version}  \n" in manual
+    assert f"\nMC-BRIDGE {version}\n" in manual
+    assert f"reports `MC-BRIDGE {version}`" in read("docs/CLI_REFERENCE.md")
+    assert f"tag **v{version}**" in read("docs/VERSIONING.md")
+
+    manual_names = {
+        f"MC-BRIDGE_User_Manual_v{major_minor}.docx",
+        f"MC-BRIDGE_User_Manual_v{major_minor}.pdf",
+    }
+    assert manual_names <= set(builder.DOC_FILES)
+    assert {f"docs/{name}" for name in manual_names} <= set(verifier.REQUIRED_PATHS)
+    assert {
+        name for name in builder.DOC_FILES if name.startswith("MC-BRIDGE_User_Manual")
+    } == manual_names
+    for name in manual_names:
+        assert (root / "docs" / name).is_file()
+        assert f"(docs/{name})" in readme
 
 
 def test_release_verifier_rejects_obsolete_numbered_stage_labels(

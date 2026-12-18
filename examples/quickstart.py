@@ -2,7 +2,17 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
+
+# Run by path from a checkout, import that checkout rather than another copy
+# that the interpreter can reach. A copy of this file outside a checkout
+# changes nothing and uses the installed package.
+for _parent in Path(__file__).resolve().parents:
+    if all((_parent / _name / "__init__.py").is_file() for _name in ("analysis", "src", "mc_bridge")):
+        if sys.path[:1] != [str(_parent)]:
+            sys.path.insert(0, str(_parent))
+        break
 
 from analysis.common.config_runtime import load_processed_config
 from mc_bridge import __version__, run_sequence

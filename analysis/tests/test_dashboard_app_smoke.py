@@ -569,6 +569,117 @@ def test_results_browser_navigation_exposes_expected_sections_and_supports_lazy_
     )
 
 
+class _WidgetAlreadyInstantiatedError(Exception):
+    """Stand-in for the error Streamlit raises when a widget-bound key is written too late."""
+
+
+class _WidgetGuardedSessionState(dict):
+    """Session state that refuses writes to keys whose widget already exists in this run."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.instantiated_widget_keys: set[str] = set()
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        if key in self.instantiated_widget_keys:
+            raise _WidgetAlreadyInstantiatedError(key)
+        super().__setitem__(key, value)
+
+    def instantiate(self, key: Any, value: Any) -> None:
+        if key is None:
+            return
+        super().__setitem__(str(key), value)
+        self.instantiated_widget_keys.add(str(key))
+
+
+class _FakeWidgetGuardedNavigationStreamlit(_FakeNavigationStreamlit):
+    def __init__(self, expected_labels: tuple[str, ...], selected_label: str) -> None:
+        super().__init__(expected_labels, selected_label)
+        self.session_state = _WidgetGuardedSessionState()
+
+    def radio(self, label: str, options: Sequence[Any], index: int = 0, format_func=None, **kwargs) -> Any:
+        value = super().radio(label, options, index=index, format_func=format_func, **kwargs)
+        self.session_state.instantiate(kwargs.get("key"), value)
+        return value
+
+    def segmented_control(self, label: str, options: Sequence[Any], default=None, format_func=None, **kwargs) -> Any:
+        value = super().segmented_control(label, options, default=default, format_func=format_func, **kwargs)
+        self.session_state.instantiate(kwargs.get("key"), value)
+        return value
+
+
+def test_main_navigation_does_not_write_page_selector_key_after_it_is_rendered(monkeypatch, tmp_path) -> None:
+    _isolate_dashboard_state(monkeypatch, tmp_path)
+    app = _load_app_module()
+    render_calls: list[str] = []
+    fake_st = _FakeWidgetGuardedNavigationStreamlit(TOP_LEVEL_PAGES, selected_label="Results")
+
+    monkeypatch.setattr(app, "st", fake_st)
+    monkeypatch.setattr(app, "_init_state", lambda: None)
+    monkeypatch.setattr(app, "_sync_theme_mode", lambda: None)
+    monkeypatch.setattr(app, "_maybe_show_resume_toast", lambda: None)
+    monkeypatch.setattr(app, "sidebar_snapshot_cache", lambda: {"project_root": app.PROJECT_ROOT, "counts": {}})
+    monkeypatch.setattr(app, "_render_sidebar", lambda snapshot: None)
+    monkeypatch.setattr(app, "_render_overview", lambda snapshot: render_calls.append("Overview"))
+    monkeypatch.setattr(app, "_render_workbench", lambda snapshot: render_calls.append("Run setup"))
+    monkeypatch.setattr(app, "_render_results", lambda: render_calls.append("Results"))
+    monkeypatch.setattr(app, "_render_modularity", lambda snapshot: render_calls.append("System map"))
+    monkeypatch.setattr(app, "_collect_persistable_ui_state", lambda: {})
+    monkeypatch.setattr(app, "_active_run_for_persistence", lambda: None)
+    monkeypatch.setattr(app, "persist_dashboard_ui_state", lambda *args, **kwargs: None)
+
+    app.main()
+
+    assert render_calls == ["Results"]
+    assert "selected_dashboard_page" in fake_st.session_state.instantiated_widget_keys
+    assert fake_st.session_state["selected_dashboard_page"] == "Results"
+    assert fake_st.session_state["_nav_selected_dashboard_page"] == "Results"
+    assert fake_st.session_state["_last_dashboard_page"] == "Results"
+
+
+def test_results_navigation_does_not_write_section_selector_key_after_it_is_rendered(monkeypatch) -> None:
+    app = _load_app_module()
+    render_calls: list[str] = []
+    fake_st = _FakeWidgetGuardedNavigationStreamlit(RESULTS_PAGES, selected_label="Logs")
+
+    monkeypatch.setattr(app, "st", fake_st)
+    monkeypatch.setattr(app, "_render_workspace_manager", lambda: render_calls.append("Workspace Manager"))
+    monkeypatch.setattr(app, "_render_dataset_explorer", lambda: render_calls.append("CSV Lab"))
+    monkeypatch.setattr(app, "_render_figure_explorer", lambda: render_calls.append("Figures"))
+    monkeypatch.setattr(app, "_render_log_explorer", lambda: render_calls.append("Logs"))
+    monkeypatch.setattr(app, "_render_debug_panel", lambda: render_calls.append("Debug"))
+
+    app._render_results()
+
+    assert render_calls == ["Logs"]
+    assert "selected_results_page" in fake_st.session_state.instantiated_widget_keys
+    assert fake_st.session_state["selected_results_page"] == "Logs"
+    assert fake_st.session_state["_nav_selected_results_page"] == "Logs"
+
+
+def test_remember_navigation_state_updates_widget_key_only_before_render(monkeypatch) -> None:
+    app = _load_app_module()
+    fake_st = SimpleNamespace(session_state=_WidgetGuardedSessionState())
+    monkeypatch.setattr(app, "st", fake_st)
+
+    assert app._remember_navigation_state("selected_dashboard_page", "Results", TOP_LEVEL_PAGES, "Overview") == "Results"
+    assert fake_st.session_state["selected_dashboard_page"] == "Results"
+
+    fake_st.session_state.instantiate("selected_dashboard_page", None)
+    assert (
+        app._remember_navigation_state(
+            "selected_dashboard_page",
+            "bogus",
+            TOP_LEVEL_PAGES,
+            "Overview",
+            widget_rendered=True,
+        )
+        == "Overview"
+    )
+    assert fake_st.session_state["_nav_selected_dashboard_page"] == "Overview"
+    assert fake_st.session_state["selected_dashboard_page"] is None
+
+
 def test_figure_explorer_reports_no_matches_after_filters(monkeypatch, tmp_path: Path) -> None:
     app = _load_app_module()
     info_messages: list[str] = []
@@ -1746,6 +1857,154 @@ def test_builtin_preset_preview_renders_in_run_setup_and_config_preview(monkeypa
     assert "### Config preview" in markdown_values
     assert "#### Preset effect on launch" in markdown_values
     assert "#### Built-in preset parameters" in markdown_values
+
+
+def test_dashboard_selects_offscreen_matplotlib_backend_before_importing_pyplot() -> None:
+    # The dashboard module imports pyplot before streamlit sets MPLBACKEND, so the
+    # module itself must choose the off-screen backend when nothing else did.
+    tree = ast.parse(Path(_load_app_module().__file__).read_text(encoding="utf-8"))
+    backend_guard_line = None
+    pyplot_import_line = None
+    for node in tree.body:
+        if isinstance(node, ast.If) and backend_guard_line is None:
+            for call in ast.walk(node):
+                if (
+                    isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Attribute)
+                    and call.func.attr == "use"
+                    and isinstance(call.func.value, ast.Name)
+                    and call.func.value.id == "matplotlib"
+                    and [arg.value for arg in call.args if isinstance(arg, ast.Constant)] == ["Agg"]
+                ):
+                    backend_guard_line = node.lineno
+                    assert "MPLBACKEND" in ast.unparse(node.test)
+        if isinstance(node, ast.Import) and any(alias.name == "matplotlib.pyplot" for alias in node.names):
+            pyplot_import_line = node.lineno
+
+    assert backend_guard_line is not None
+    assert pyplot_import_line is not None
+    assert backend_guard_line < pyplot_import_line
+
+
+def _app_test_with_tmp_results(monkeypatch, tmp_path: Path):
+    from streamlit.testing.v1 import AppTest
+
+    app = _load_app_module()
+    _isolate_dashboard_state(monkeypatch, tmp_path)
+    project_root = workspace.PROJECT_ROOT
+    _patch_workspace_roots(monkeypatch, tmp_path / "repo")
+    monkeypatch.setattr(workspace, "PROJECT_ROOT", project_root)
+    (workspace.DATA_DIR / "example.csv").write_text("x,y\n1,2\n3,4\n", encoding="utf-8")
+    (workspace.LOGS_DIR / "example.log").write_text("line\n", encoding="utf-8")
+    return AppTest.from_file(str(Path(app.__file__)), default_timeout=120)
+
+
+def _run_without_app_exception(at, step: str) -> None:
+    at.run()
+    messages = [str(exc.message) for exc in at.exception]
+    assert not messages, f"{step}: {messages}"
+
+
+def test_every_dashboard_page_and_results_section_renders_without_session_state_errors(
+    monkeypatch, tmp_path
+) -> None:
+    at = _app_test_with_tmp_results(monkeypatch, tmp_path)
+    _run_without_app_exception(at, "first run")
+    assert tuple(at.segmented_control[0].options) == TOP_LEVEL_PAGES
+
+    for page in (*TOP_LEVEL_PAGES, "Overview"):
+        at.segmented_control[0].set_value(page)
+        _run_without_app_exception(at, f"page {page}")
+        assert at.session_state["selected_dashboard_page"] == page
+        assert at.session_state["_nav_selected_dashboard_page"] == page
+
+    at.segmented_control[0].set_value("Results")
+    _run_without_app_exception(at, "page Results")
+    assert tuple(at.radio[0].options) == RESULTS_PAGES
+    for section in (*RESULTS_PAGES, "Workspace Manager"):
+        at.radio[0].set_value(section)
+        _run_without_app_exception(at, f"results section {section}")
+        assert at.session_state["selected_results_page"] == section
+        assert at.session_state["_nav_selected_results_page"] == section
+    import matplotlib
+
+    assert matplotlib.get_backend().lower() == "agg"
+
+    at.segmented_control[0].set_value(None)
+    _run_without_app_exception(at, "page selector cleared")
+    assert at.session_state["_nav_selected_dashboard_page"] in TOP_LEVEL_PAGES
+    _run_without_app_exception(at, "rerun after page selector cleared")
+    assert at.session_state["selected_dashboard_page"] in TOP_LEVEL_PAGES
+
+
+def test_run_setup_controls_presets_and_reset_run_without_session_state_errors(monkeypatch, tmp_path) -> None:
+    def widget_by_key(widgets, key):
+        for widget in widgets:
+            if widget.key == key:
+                return widget
+        raise AssertionError(f"Widget with key {key!r} was not rendered")
+
+    at = _app_test_with_tmp_results(monkeypatch, tmp_path)
+    _run_without_app_exception(at, "first run")
+    at.segmented_control[0].set_value("Run setup")
+    _run_without_app_exception(at, "page Run setup")
+
+    checkbox_keys = [widget.key for widget in at.checkbox if widget.key and not widget.disabled]
+    assert "launch_enable_isi" in checkbox_keys
+    for key in checkbox_keys:
+        if key == "auto_refresh":
+            continue
+        widgets = [widget for widget in at.checkbox if widget.key == key and not widget.disabled]
+        if not widgets:
+            continue
+        widgets[0].set_value(not widgets[0].value)
+        _run_without_app_exception(at, f"checkbox {key}")
+
+    # launch_config_mode is left alone: its edited-YAML option writes the run-only
+    # config under the project tree, which an AppTest script cannot redirect.
+    # Streamlit 1.57 exposes formatted labels in Radio.options but expects
+    # the underlying option values in set_value. Exercise the actual mode keys.
+    app = _load_app_module()
+    performance_keys = [item.key for item in app.performance_mode_options(app.detect_cpu_profile())]
+    for key, options in (
+        ("performance_mode_ui", performance_keys),
+        ("launch_ablation", list(widget_by_key(at.radio, "launch_ablation").options)),
+    ):
+        for option in options:
+            radio = widget_by_key(at.radio, key)
+            if radio.disabled:
+                break
+            radio.set_value(option)
+            _run_without_app_exception(at, f"radio {key} = {option}")
+            assert at.session_state[key] == option
+        assert at.session_state["selected_dashboard_page"] == "Run setup"
+
+    modes = list(widget_by_key(at.multiselect, "selected_modes").options)
+    for selection in (modes[:1], modes[:2], modes):
+        widget_by_key(at.multiselect, "selected_modes").set_value(selection)
+        _run_without_app_exception(at, f"modes {selection}")
+
+    for key in ("workbench_recipe_core", "workbench_recipe_sensitivity", "workbench_recipe_timing", "workbench_recipe_capacity"):
+        widget_by_key(at.button, key).click()
+        _run_without_app_exception(at, f"button {key}")
+
+    widget_by_key(at.text_input, "workbench_user_preset_name").input("smoke preset")
+    _run_without_app_exception(at, "preset name")
+    widget_by_key(at.button, "workbench_user_preset_save").click()
+    _run_without_app_exception(at, "save user preset")
+    widget_by_key(at.button, "workbench_user_preset_apply").click()
+    _run_without_app_exception(at, "apply user preset")
+    _run_without_app_exception(at, "rerun after applying user preset")
+    assert at.session_state["selected_dashboard_page"] == "Run setup"
+
+    widget_by_key(at.button, "workbench_reset_defaults").click()
+    _run_without_app_exception(at, "reset run form")
+    assert at.session_state["selected_dashboard_page"] == "Run setup"
+
+    at.segmented_control[0].set_value("Results")
+    _run_without_app_exception(at, "page Results after reset")
+    at.segmented_control[0].set_value("Run setup")
+    _run_without_app_exception(at, "page Run setup after reset")
 
 
 def test_provenance_bundle_includes_csv_sidecar_and_manifest(tmp_path, monkeypatch) -> None:

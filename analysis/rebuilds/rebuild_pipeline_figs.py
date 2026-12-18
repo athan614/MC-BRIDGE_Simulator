@@ -11,6 +11,14 @@ Output:
 """
 
 from __future__ import annotations
+
+if not __package__:  # Run by path: this checkout goes first on the import path.
+    import sys
+    from pathlib import Path
+    _CHECKOUT_ROOT = str(next(p for p in Path(__file__).resolve().parents if (p / "analysis" / "__init__.py").is_file()))
+    if sys.path[:1] != [_CHECKOUT_ROOT]:
+        sys.path.insert(0, _CHECKOUT_ROOT)
+
 import sys, os
 from pathlib import Path
 from typing import List, Tuple
@@ -24,7 +32,6 @@ from scipy.stats import gaussian_kde  # type: ignore
 import yaml
 
 project_root = Path(__file__).resolve().parents[2]
-sys.path.append(str(project_root))
 
 from analysis.common.ieee_plot_style import apply_ieee_style
 
